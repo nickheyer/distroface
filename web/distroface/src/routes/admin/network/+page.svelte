@@ -53,6 +53,8 @@
 	let mtlsMode = $state<MTLSMode>(MTLSMode.MTLS_MODE_OFF);
 	let primarySource = $state<CertSource>(CertSource.CONFIG);
 	let acmeEnabled = $state(false);
+	let acmeInheritable = $state(false);
+	let acmeModifiable = $state(false);
 	let challengePort = $state('');
 	let renewMinutes = $state(10);
 
@@ -61,6 +63,8 @@
 	const mtlsAct = new Act();
 	const primaryAct = new Act();
 	const acmeSwitchAct = new Act();
+	const acmeInheritAct = new Act();
+	const acmeModifyAct = new Act();
 	const acmePortAct = new Act();
 	const acmeRenewAct = new Act();
 	const appCertAct = new Act();
@@ -133,6 +137,8 @@
 		mtlsMode = s.tls?.mtlsMode ?? MTLSMode.MTLS_MODE_OFF;
 		primarySource = s.tls?.primarySource || CertSource.CONFIG;
 		acmeEnabled = s.acme?.enabled ?? false;
+		acmeInheritable = s.acme?.inheritable ?? false;
+		acmeModifiable = s.acme?.modifiable ?? false;
 		challengePort = s.acme?.challengePort ?? '';
 		renewMinutes = s.acme?.renewIntervalMinutes ?? 10;
 	}
@@ -219,6 +225,16 @@
 	function setAcmeEnabled(v: boolean) {
 		acmeEnabled = v;
 		apply(acmeSwitchAct, { acme: { enabled: v } }, ['acme.enabled']);
+	}
+
+	function setAcmeInheritable(v: boolean) {
+		acmeInheritable = v;
+		apply(acmeInheritAct, { acme: { inheritable: v } }, ['acme.inheritable']);
+	}
+
+	function setAcmeModifiable(v: boolean) {
+		acmeModifiable = v;
+		apply(acmeModifyAct, { acme: { modifiable: v } }, ['acme.modifiable']);
 	}
 
 	function commitChallengePort() {
@@ -516,6 +532,40 @@
 					/>
 				</FormField>
 			</div>
+			<FormField
+				label="Inheritable"
+				layout="toggle"
+				help={lockHint(
+					'acme.inheritable',
+					'Organizations and portals with no ACME settings of their own order with the account, challenge and DNS provider below'
+				)}
+				tag={acmeInheritAct.tag}
+				error={acmeInheritAct.error}
+			>
+				<Switch
+					checked={acmeInheritable}
+					disabled={acmeInheritAct.busy || locked('acme.inheritable')}
+					onCheckedChange={setAcmeInheritable}
+				/>
+			</FormField>
+			<FormField
+				label="Modifiable"
+				layout="toggle"
+				help={lockHint(
+					'acme.modifiable',
+					acmeInheritable
+						? 'They may set single values over the inherited ones, such as the email or the DNS zone, off makes one value of their own replace the inherited configuration whole'
+						: 'Applies once the configuration is inheritable'
+				)}
+				tag={acmeModifyAct.tag}
+				error={acmeModifyAct.error}
+			>
+				<Switch
+					checked={acmeModifiable}
+					disabled={acmeModifyAct.busy || locked('acme.modifiable')}
+					onCheckedChange={setAcmeModifiable}
+				/>
+			</FormField>
 		</FormSection>
 
 		<AcmeSettings scope={systemScope} onsaved={refresh} />

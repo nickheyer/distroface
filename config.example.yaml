@@ -100,6 +100,14 @@ logging:
 #     email: "admin@example.com"
 #     directory_url: ""                    # Empty means lets encrypt production
 #     challenge_port: "80"                 # Empty disables http-01
+#     inheritable: false                   # Orgs and portals without acme settings use this setup
+#     modifiable: false                    # With inheritable, they may override single values
+#     challenge: "ACME_CHALLENGE_TYPE_DNS_01" # Unset lets the ca pick http-01 or tls-alpn-01
+#     dns:
+#       provider: "DNS_PROVIDER_ROUTE53"   # RFC2136, CLOUDFLARE, or ROUTE53
+#       access_key_id: ""                  # Empty with an empty secret uses the aws environment
+#       secret_access_key: ""
+#       hosted_zone_id: ""                 # Empty finds the zone by name
 #   auth:
 #     local_enabled: true
 #     local_allow_registration: false

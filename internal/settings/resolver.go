@@ -46,6 +46,7 @@ type Resolver struct {
 type effectiveEntry struct {
 	settings *v1.Settings
 	prov     []*v1.FieldProvenance
+	acme     ACMEStanding
 }
 
 func NewResolver(store Store, fileOverrides *v1.Settings) *Resolver {
@@ -229,22 +230,39 @@ type tierRow struct {
 
 // Effective resolves the full chain for a scope with provenance, merged once per write
 func (r *Resolver) Effective(ctx context.Context, scope v1.SettingsScopeType, scopeID string) (*v1.Settings, []*v1.FieldProvenance, error) {
+	entry, err := r.resolved(ctx, scope, scopeID)
+	if err != nil {
+		return nil, nil, err
+	}
+	return entry.clone()
+}
+
+// Resolved account setup of one tier plus its standing
+func (r *Resolver) ScopedACME(ctx context.Context, scope v1.SettingsScopeType, scopeID string) (*v1.ACMESettings, ACMEStanding, error) {
+	entry, err := r.resolved(ctx, scope, scopeID)
+	if err != nil {
+		return nil, ACMEStanding{}, err
+	}
+	return proto.Clone(entry.settings.GetAcme()).(*v1.ACMESettings), entry.acme, nil
+}
+
+// Cached merge of one scope, filled on first read
+func (r *Resolver) resolved(ctx context.Context, scope v1.SettingsScopeType, scopeID string) (effectiveEntry, error) {
 	key := scopeKey{scope, scopeID}
 	r.mu.RLock()
 	cached, ok := r.effective[key]
 	r.mu.RUnlock()
 	if ok {
-		return cached.clone()
+		return cached, nil
 	}
-	eff, prov, err := r.merge(ctx, scope, scopeID)
+	entry, err := r.mergeWith(ctx, scope, scopeID, nil)
 	if err != nil {
-		return nil, nil, err
+		return effectiveEntry{}, err
 	}
-	entry := effectiveEntry{settings: eff, prov: prov}
 	r.mu.Lock()
 	r.effective[key] = entry
 	r.mu.Unlock()
-	return entry.clone()
+	return entry, nil
 }
 
 // Callers may edit what they get, the cached copy stays pristine
@@ -256,13 +274,9 @@ func (e effectiveEntry) clone() (*v1.Settings, []*v1.FieldProvenance, error) {
 	return proto.Clone(e.settings).(*v1.Settings), prov, nil
 }
 
-// Merges stored tiers over defaults under file pins
-func (r *Resolver) merge(ctx context.Context, scope v1.SettingsScopeType, scopeID string) (*v1.Settings, []*v1.FieldProvenance, error) {
-	return r.mergeWith(ctx, scope, scopeID, nil)
-}
-
-// Merge with unsaved rows standing in for stored tiers
-func (r *Resolver) mergeWith(ctx context.Context, scope v1.SettingsScopeType, scopeID string, pending map[scopeKey]*v1.Settings) (*v1.Settings, []*v1.FieldProvenance, error) {
+// Merges tiers over defaults, pending rows replace stored ones
+func (r *Resolver) mergeWith(ctx context.Context, scope v1.SettingsScopeType, scopeID string, pending map[scopeKey]*v1.Settings) (effectiveEntry, error) {
+	none := effectiveEntry{}
 	stored := func(sc v1.SettingsScopeType, id string) (*v1.Settings, error) {
 		if row, ok := pending[scopeKey{sc, id}]; ok {
 			return row, nil
@@ -273,7 +287,7 @@ func (r *Resolver) mergeWith(ctx context.Context, scope v1.SettingsScopeType, sc
 
 	system, err := stored(v1.SettingsScopeType_SETTINGS_SCOPE_TYPE_SYSTEM, "")
 	if err != nil {
-		return nil, nil, err
+		return none, err
 	}
 	chain = append(chain, tierRow{system, v1.SettingsTier_SETTINGS_TIER_SYSTEM})
 
@@ -281,21 +295,21 @@ func (r *Resolver) mergeWith(ctx context.Context, scope v1.SettingsScopeType, sc
 	case v1.SettingsScopeType_SETTINGS_SCOPE_TYPE_ORG:
 		org, err := stored(scope, scopeID)
 		if err != nil {
-			return nil, nil, err
+			return none, err
 		}
 		chain = append(chain, tierRow{org, v1.SettingsTier_SETTINGS_TIER_ORG})
 	case v1.SettingsScopeType_SETTINGS_SCOPE_TYPE_PORTAL:
 		orgID, err := r.orgForPortal(ctx, scopeID)
 		if err != nil {
-			return nil, nil, err
+			return none, err
 		}
 		org, err := stored(v1.SettingsScopeType_SETTINGS_SCOPE_TYPE_ORG, orgID)
 		if err != nil {
-			return nil, nil, err
+			return none, err
 		}
 		portal, err := stored(scope, scopeID)
 		if err != nil {
-			return nil, nil, err
+			return none, err
 		}
 		chain = append(chain,
 			tierRow{org, v1.SettingsTier_SETTINGS_TIER_ORG},
@@ -303,20 +317,35 @@ func (r *Resolver) mergeWith(ctx context.Context, scope v1.SettingsScopeType, sc
 	case v1.SettingsScopeType_SETTINGS_SCOPE_TYPE_REPO:
 		orgID, err := r.orgForRepo(ctx, scopeID)
 		if err != nil {
-			return nil, nil, err
+			return none, err
 		}
 		if orgID != "" {
 			org, err := stored(v1.SettingsScopeType_SETTINGS_SCOPE_TYPE_ORG, orgID)
 			if err != nil {
-				return nil, nil, err
+				return none, err
 			}
 			chain = append(chain, tierRow{org, v1.SettingsTier_SETTINGS_TIER_ORG})
 		}
 		repo, err := stored(scope, scopeID)
 		if err != nil {
-			return nil, nil, err
+			return none, err
 		}
 		chain = append(chain, tierRow{repo, v1.SettingsTier_SETTINGS_TIER_REPO})
+	}
+
+	// Instance tier resolved alone gates the tiers below
+	var sys *v1.Settings
+	standing := ACMEStanding{Configured: true, InstanceAWS: true}
+	if scope != v1.SettingsScopeType_SETTINGS_SCOPE_TYPE_SYSTEM {
+		sys = proto.Clone(Defaults()).(*v1.Settings)
+		overlay(sys.ProtoReflect(), system.ProtoReflect(), "", v1.SettingsTier_SETTINGS_TIER_SYSTEM, map[string]v1.SettingsTier{})
+		if r.overrides != nil {
+			overlay(sys.ProtoReflect(), r.overrides.ProtoReflect(), "", v1.SettingsTier_SETTINGS_TIER_FILE, map[string]v1.SettingsTier{})
+		}
+		var shared bool
+		if shared, standing = acmeStanding(sys.GetAcme(), chain[1:]); !shared {
+			chain[0].row = withoutPaths(system, scopedACMEPaths)
+		}
 	}
 
 	eff := proto.Clone(Defaults()).(*v1.Settings)
@@ -328,15 +357,10 @@ func (r *Resolver) mergeWith(ctx context.Context, scope v1.SettingsScopeType, sc
 	if r.overrides != nil {
 		overlay(eff.ProtoReflect(), r.overrides.ProtoReflect(), "", v1.SettingsTier_SETTINGS_TIER_FILE, prov)
 	}
-	if scope != v1.SettingsScopeType_SETTINGS_SCOPE_TYPE_SYSTEM {
-		sys := proto.Clone(Defaults()).(*v1.Settings)
-		overlay(sys.ProtoReflect(), system.ProtoReflect(), "", v1.SettingsTier_SETTINGS_TIER_SYSTEM, map[string]v1.SettingsTier{})
-		if r.overrides != nil {
-			overlay(sys.ProtoReflect(), r.overrides.ProtoReflect(), "", v1.SettingsTier_SETTINGS_TIER_FILE, map[string]v1.SettingsTier{})
-		}
+	if sys != nil {
 		clampGit(eff, sys.GetGit(), prov)
 	}
-	return eff, provenanceList(prov), nil
+	return effectiveEntry{settings: eff, prov: provenanceList(prov), acme: standing}, nil
 }
 
 // Lower tiers may tighten the instance git limits, a looser value falls back to the instance
@@ -473,11 +497,15 @@ func (r *Resolver) validate(ctx context.Context, scope v1.SettingsScopeType, sco
 	r.mu.RLock()
 	checks := append([]Validator{}, r.checks...)
 	r.mu.RUnlock()
-	if len(checks) == 0 {
+	if len(checks) == 0 && !Touched(paths, "acme.challenge", "acme.dns") {
 		return nil
 	}
-	eff, _, err := r.mergeWith(ctx, scope, scopeID, map[scopeKey]*v1.Settings{{scope, scopeID}: pending})
+	merged, err := r.mergeWith(ctx, scope, scopeID, map[scopeKey]*v1.Settings{{scope, scopeID}: pending})
 	if err != nil {
+		return err
+	}
+	eff := merged.settings
+	if err := acmeStandingRules(paths, eff.GetAcme(), merged.acme); err != nil {
 		return err
 	}
 	for _, check := range checks {

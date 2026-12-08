@@ -19,6 +19,7 @@ var readOnlyPaths = []string{
 	"acme.eab_hmac_key_set",
 	"acme.dns.tsig_secret_set",
 	"acme.dns.api_token_set",
+	"acme.dns.secret_access_key_set",
 }
 
 // Acme account, challenge and dns a lower tier may store
@@ -29,6 +30,41 @@ var scopedACMEPaths = []string{
 
 // Credentials bound to one directory, never inherited across directories
 var acmeAccountPaths = []string{"acme.account_key", "acme.eab_key_id", "acme.eab_hmac_key", "acme.ca_bundle"}
+
+// How an org or portal comes by its acme setup
+type ACMEStanding struct {
+	Configured  bool // Uses the instance setup or stores its own
+	InstanceAWS bool // Keyless route53 may sign as the instance
+}
+
+// Instance toggles decide what the tiers below receive
+func acmeStanding(sys *v1.ACMESettings, lower []tierRow) (shared bool, standing ACMEStanding) {
+	owned := storesAny(lower, scopedACMEPaths)
+	open := sys.GetInheritable() && sys.GetModifiable()
+	shared = sys.GetInheritable() && (open || !owned)
+	return shared, ACMEStanding{
+		Configured:  owned || shared,
+		InstanceAWS: open || !storesAny(lower, []string{"acme.dns"}),
+	}
+}
+
+func storesAny(rows []tierRow, roots []string) bool {
+	for _, t := range rows {
+		for _, path := range setLeafPaths(t.row) {
+			if within(path, roots) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// Copy of a row with the paths cleared
+func withoutPaths(row *v1.Settings, paths []string) *v1.Settings {
+	out := proto.Clone(row).(*v1.Settings)
+	_ = applyMask(out, &v1.Settings{}, paths)
+	return out
+}
 
 // Relay and sender, owned together by one tier
 var mailRelayPaths = []string{
@@ -339,6 +375,8 @@ func Redact(s *v1.Settings) {
 			dns.TsigSecret = nil
 			dns.ApiTokenSet = dns.ApiToken != nil && *dns.ApiToken != ""
 			dns.ApiToken = nil
+			dns.SecretAccessKeySet = dns.SecretAccessKey != nil && *dns.SecretAccessKey != ""
+			dns.SecretAccessKey = nil
 		}
 	}
 	if mail := s.GetMail(); mail != nil {

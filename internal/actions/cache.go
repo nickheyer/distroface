@@ -68,12 +68,11 @@ func (m *Manager) cacheAuth(w http.ResponseWriter, r *http.Request) (*cacheScope
 		cacheError(w, http.StatusUnauthorized, "job token required")
 		return nil, false
 	}
-	user, err := m.auth.ValidateAPIToken(ctx, token)
-	if err != nil || user == nil || user.TokenID == "" {
+	job, err := m.cacheJob(ctx, token)
+	if errors.Is(err, errCacheToken) {
 		cacheError(w, http.StatusUnauthorized, "invalid job token")
 		return nil, false
 	}
-	job, err := m.store.GetActionsJobByTokenID(ctx, user.TokenID)
 	if err != nil {
 		cacheError(w, http.StatusInternalServerError, "lookup failed")
 		return nil, false
@@ -97,6 +96,20 @@ func (m *Manager) cacheAuth(w http.ResponseWriter, r *http.Request) (*cacheScope
 		return nil, false
 	}
 	return &cacheScope{job: job, run: run, repo: repo}, true
+}
+
+var errCacheToken = errors.New("invalid job token")
+
+// Toolkit sends the runtime jwt, older clients send the job api token
+func (m *Manager) cacheJob(ctx context.Context, token string) (*db.ActionsJob, error) {
+	if jobID, _, err := m.ParseRuntimeToken(token); err == nil {
+		return m.store.GetActionsJob(ctx, jobID)
+	}
+	user, err := m.auth.ValidateAPIToken(ctx, token)
+	if err != nil || user == nil || user.TokenID == "" {
+		return nil, errCacheToken
+	}
+	return m.store.GetActionsJobByTokenID(ctx, user.TokenID)
 }
 
 // Refs whose entries restore first, the run's own then the default branch

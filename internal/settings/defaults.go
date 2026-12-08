@@ -40,6 +40,8 @@ func Defaults() *v1.Settings {
 			ChallengePort:        new("80"),
 			RedirectHttp:         new(true),
 			RenewIntervalMinutes: proto.Int32(10),
+			Inheritable:          new(false),
+			Modifiable:           new(false),
 			Dns: &v1.ACMEDNSSettings{
 				PropagationTimeoutSeconds: proto.Int32(120),
 			},

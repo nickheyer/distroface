@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -195,15 +196,16 @@ func TestCertSubjectUsesCoveringWildcard(t *testing.T) {
 	dnsChallenge := &v1.Settings{
 		Server: &v1.ServerSettings{PublicHostname: proto.String("registry.eng.example.com")},
 		Acme: &v1.ACMESettings{
-			Enabled:   proto.Bool(true),
-			Challenge: v1.ACMEChallengeType_ACME_CHALLENGE_TYPE_DNS_01.Enum(),
+			Enabled:     proto.Bool(true),
+			Inheritable: proto.Bool(true),
+			Challenge:   v1.ACMEChallengeType_ACME_CHALLENGE_TYPE_DNS_01.Enum(),
 			Dns: &v1.ACMEDNSSettings{
 				Provider: v1.DNSProvider_DNS_PROVIDER_CLOUDFLARE.Enum(),
 				ApiToken: proto.String("token"),
 			},
 		},
 	}
-	seedSystem(t, res, dnsChallenge, "server.public_hostname", "acme.enabled", "acme.challenge", "acme.dns.provider", "acme.dns.api_token")
+	seedSystem(t, res, dnsChallenge, "server.public_hostname", "acme.enabled", "acme.inheritable", "acme.challenge", "acme.dns.provider", "acme.dns.api_token")
 	e := newTestEngine(t, store, res, "", "")
 	ctx := context.Background()
 
@@ -294,7 +296,7 @@ func TestRFC2136PublishesChallengeRecord(t *testing.T) {
 		Server:      proto.String(ln.Addr().String()),
 		TsigKeyName: proto.String("distroface"),
 		TsigSecret:  proto.String(secret),
-	})
+	}, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -315,7 +317,7 @@ func TestRFC2136PublishesChallengeRecord(t *testing.T) {
 		t.Fatal("nameserver saw no signed update")
 	}
 
-	if _, err := dnsProvider(&v1.ACMEDNSSettings{}); err == nil {
+	if _, err := dnsProvider(&v1.ACMEDNSSettings{}, true); err == nil {
 		t.Error("an unset provider must not build a client")
 	}
 }
@@ -341,6 +343,91 @@ func TestBrokenChallengeSettingsSurface(t *testing.T) {
 	st := e.AppStatus(ctx)
 	if st.GetState() != v1.CertState_CERT_STATE_ERROR || !strings.Contains(strings.Join(st.GetProblems(), " "), "no dns provider") {
 		t.Fatalf("status hides the broken settings: %v %v", st.GetState(), st.GetProblems())
+	}
+}
+
+// An org orders with the instance account only when it is shared
+func TestScopedManagerFollowsSharing(t *testing.T) {
+	// No machine profile may decide whether the aws config loads
+	t.Setenv("AWS_PROFILE", "")
+	t.Setenv("AWS_CONFIG_FILE", filepath.Join(t.TempDir(), "config"))
+	t.Setenv("AWS_SHARED_CREDENTIALS_FILE", filepath.Join(t.TempDir(), "credentials"))
+	store := newTestStore(t)
+	res := settings.NewResolver(store, nil)
+	seedSystem(t, res, &v1.Settings{
+		Server: &v1.ServerSettings{PublicHostname: proto.String("registry.example.com")},
+		Acme: &v1.ACMESettings{
+			Enabled:   proto.Bool(true),
+			Email:     proto.String("ops@example.com"),
+			Challenge: v1.ACMEChallengeType_ACME_CHALLENGE_TYPE_DNS_01.Enum(),
+			Dns:       &v1.ACMEDNSSettings{Provider: v1.DNSProvider_DNS_PROVIDER_ROUTE53.Enum()},
+		},
+	}, "server.public_hostname", "acme.enabled", "acme.email", "acme.challenge", "acme.dns.provider")
+	e := newTestEngine(t, store, res, "", "")
+	ctx := context.Background()
+
+	org := &storage.Organization{Name: "acme", CreatedBy: "t"}
+	if err := store.CreateOrganization(ctx, org); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CreateCertificateDomain(ctx, &storage.CertificateDomain{
+		Domain: "www.acme.io", Scope: v1.CertificateDomainScope_CERTIFICATE_DOMAIN_SCOPE_ORG,
+		OrgID: &org.ID, Approved: true, CreatedBy: "t",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	orgScope := v1.SettingsScopeType_SETTINGS_SCOPE_TYPE_ORG
+	share := func(inheritable, modifiable bool) {
+		t.Helper()
+		seedSystem(t, res, &v1.Settings{Acme: &v1.ACMESettings{
+			Inheritable: proto.Bool(inheritable), Modifiable: proto.Bool(modifiable),
+		}}, "acme.inheritable", "acme.modifiable")
+		e.InvalidateLocal()
+	}
+	orgErr := func() error {
+		t.Helper()
+		m := e.managerForHost(ctx, "www.acme.io")
+		if m == nil {
+			t.Fatal("no manager for the org domain")
+		}
+		return m.err
+	}
+
+	if m := e.managerForHost(ctx, "registry.example.com"); m == nil || m.err != nil {
+		t.Fatalf("instance keyless route53 manager = %v", m)
+	}
+	if err := orgErr(); err == nil || !strings.Contains(err.Error(), "acme.inheritable") {
+		t.Fatalf("org without settings and sharing off = %v", err)
+	}
+	share(true, false)
+	if err := orgErr(); err != nil {
+		t.Fatalf("org on the shared instance setup: %v", err)
+	}
+	if e.managerForHost(ctx, "www.acme.io") != e.managerForHost(ctx, "registry.example.com") {
+		t.Error("an unchanged inherited setup built a second acme client")
+	}
+
+	// A keyless block the org saved while allowed stops signing as the instance
+	share(true, true)
+	if _, err := res.Update(ctx, orgScope, org.ID, &v1.Settings{Acme: &v1.ACMESettings{
+		Dns: &v1.ACMEDNSSettings{HostedZoneId: proto.String("ZORG")},
+	}}, []string{"acme.dns.hosted_zone_id"}); err != nil {
+		t.Fatal(err)
+	}
+	e.InvalidateLocal()
+	if err := orgErr(); err != nil {
+		t.Fatalf("org zone over the instance provider with both toggles: %v", err)
+	}
+	if _, err := res.Update(ctx, orgScope, org.ID, &v1.Settings{Acme: &v1.ACMESettings{
+		Email:     proto.String("org@example.com"),
+		Challenge: v1.ACMEChallengeType_ACME_CHALLENGE_TYPE_DNS_01.Enum(),
+		Dns:       &v1.ACMEDNSSettings{Provider: v1.DNSProvider_DNS_PROVIDER_ROUTE53.Enum()},
+	}}, []string{"acme.email", "acme.challenge", "acme.dns.provider"}); err != nil {
+		t.Fatal(err)
+	}
+	share(false, false)
+	if err := orgErr(); err == nil || !strings.Contains(err.Error(), "aws environment of the instance") {
+		t.Fatalf("stranded keyless org route53 = %v", err)
 	}
 }
 

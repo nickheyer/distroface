@@ -5,6 +5,8 @@ import (
 	"time"
 
 	"github.com/nickheyer/distroface/internal/db"
+	"net/http"
+	"net/http/httptest"
 )
 
 func TestCacheSignature(t *testing.T) {
@@ -93,5 +95,31 @@ func TestPickCache(t *testing.T) {
 	}
 	if got := pickCache(entries, "npm-linux", true, prefer); got != nil {
 		t.Errorf("exact lookup matched a prefix %+v", got)
+	}
+}
+
+func TestCacheAcceptsRuntimeToken(t *testing.T) {
+	h := newResultsHarness(t)
+	srv := httptest.NewServer(h.m.CacheHandler())
+	t.Cleanup(srv.Close)
+	token, err := h.m.runtimeToken(h.job.ID, h.run.ID, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lookup := func(bearer string) int {
+		req, _ := http.NewRequest(http.MethodGet, srv.URL+"/_apis/artifactcache/cache?keys=npm-abc&version=v1", nil)
+		req.Header.Set("Authorization", "Bearer "+bearer)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	if got := lookup(token); got != http.StatusNoContent {
+		t.Fatalf("runtime token miss answered %d, want 204", got)
+	}
+	if got := lookup("not-a-token"); got != http.StatusUnauthorized {
+		t.Fatalf("bad token answered %d, want 401", got)
 	}
 }

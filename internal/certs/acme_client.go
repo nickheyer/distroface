@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
+	"log/slog"
 	"net"
 	"strconv"
 	"strings"
@@ -19,6 +20,7 @@ import (
 	"github.com/mholt/acmez/v3/acme"
 	"github.com/nickheyer/distroface/internal/settings"
 	v1 "github.com/nickheyer/distroface/pkg/proto/distroface/v1"
+	"go.uber.org/zap/exp/zapslog"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -38,7 +40,7 @@ func (m *acmeManager) dns01() bool {
 }
 
 // Publishing client for a tier's dns block
-func dnsProvider(dns *v1.ACMEDNSSettings) (certmagic.DNSProvider, error) {
+func dnsProvider(dns *v1.ACMEDNSSettings, instanceAWS bool) (certmagic.DNSProvider, error) {
 	switch dns.GetProvider() {
 	case v1.DNSProvider_DNS_PROVIDER_RFC2136:
 		server := strings.TrimSpace(dns.GetServer())
@@ -64,17 +66,23 @@ func dnsProvider(dns *v1.ACMEDNSSettings) (certmagic.DNSProvider, error) {
 			return nil, fmt.Errorf("cloudflare dns has no api token configured")
 		}
 		return &cloudflare.Provider{APIToken: token}, nil
+	case v1.DNSProvider_DNS_PROVIDER_ROUTE53:
+		return route53Provider(dns, instanceAWS)
 	}
 	return nil, fmt.Errorf("the dns-01 challenge has no dns provider configured")
 }
 
 // Dns-01 solver from a tier's dns block
-func (e *Engine) dnsSolver(dns *v1.ACMEDNSSettings) (acmez.Solver, error) {
-	provider, err := dnsProvider(dns)
+func (e *Engine) dnsSolver(dns *v1.ACMEDNSSettings, instanceAWS bool) (acmez.Solver, error) {
+	provider, err := dnsProvider(dns, instanceAWS)
 	if err != nil {
 		return nil, err
 	}
 	timeout := time.Duration(dns.GetPropagationTimeoutSeconds()) * time.Second
+	if r53, ok := provider.(*route53DNS); ok {
+		r53.log = slog.New(zapslog.NewHandler(e.acmeLog.Core()))
+		r53.maxWait = max(timeout, route53SyncWait)
+	}
 	if timeout <= 0 {
 		timeout = -1
 	}
@@ -93,7 +101,7 @@ func (e *Engine) dnsSolver(dns *v1.ACMEDNSSettings) (acmez.Solver, error) {
 }
 
 // Issuer for one tier's effective settings
-func (e *Engine) issuerTemplate(eff *v1.ACMESettings) (certmagic.ACMEIssuer, error) {
+func (e *Engine) issuerTemplate(eff *v1.ACMESettings, instanceAWS bool) (certmagic.ACMEIssuer, error) {
 	directory := strings.TrimSpace(eff.GetDirectoryUrl())
 	if directory == "" {
 		directory = certmagic.LetsEncryptProductionCA
@@ -139,7 +147,7 @@ func (e *Engine) issuerTemplate(eff *v1.ACMESettings) (certmagic.ACMEIssuer, err
 			return tmpl, fmt.Errorf("the http-01 challenge is selected but the challenge port is empty")
 		}
 	case v1.ACMEChallengeType_ACME_CHALLENGE_TYPE_DNS_01:
-		solver, err := e.dnsSolver(eff.GetDns())
+		solver, err := e.dnsSolver(eff.GetDns(), instanceAWS)
 		if err != nil {
 			return tmpl, err
 		}
@@ -149,9 +157,9 @@ func (e *Engine) issuerTemplate(eff *v1.ACMESettings) (certmagic.ACMEIssuer, err
 }
 
 // One acme client per distinct effective account and challenge setup
-func (e *Engine) managerFor(eff *v1.ACMESettings) *acmeManager {
+func (e *Engine) managerFor(eff *v1.ACMESettings, standing settings.ACMEStanding) *acmeManager {
 	raw, _ := proto.MarshalOptions{Deterministic: true}.Marshal(eff)
-	key := e.listenPort + "|" + string(raw)
+	key := fmt.Sprintf("%s|%t|%t|%s", e.listenPort, standing.Configured, standing.InstanceAWS, raw)
 
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -167,7 +175,10 @@ func (e *Engine) managerFor(eff *v1.ACMESettings) *acmeManager {
 			return e.certSubject(ctx, m, name)
 		},
 	})
-	tmpl, err := e.issuerTemplate(eff)
+	tmpl, err := e.issuerTemplate(eff, standing.InstanceAWS)
+	if !standing.Configured {
+		err = fmt.Errorf("this scope stores no acme settings and the instance does not share its own, set an account here or have a system admin turn on acme.inheritable")
+	}
 	m.err = err
 	m.issuer = certmagic.NewACMEIssuer(m.cfg, tmpl)
 	m.cfg.Issuers = []certmagic.Issuer{m.issuer}
@@ -176,26 +187,35 @@ func (e *Engine) managerFor(eff *v1.ACMESettings) *acmeManager {
 }
 
 // Nil when acme is off or the directory is ours
-func (e *Engine) tierManager(ctx context.Context, eff *v1.ACMESettings) *acmeManager {
+func (e *Engine) tierManager(ctx context.Context, eff *v1.ACMESettings, standing settings.ACMEStanding) *acmeManager {
 	if !eff.GetEnabled() || e.selfDirectory(ctx, eff.GetDirectoryUrl()) {
 		return nil
 	}
-	return e.managerFor(eff)
+	return e.managerFor(eff, standing)
 }
 
 // System tier account, nil when acme is off
 func (e *Engine) defaultManager(ctx context.Context) *acmeManager {
-	return e.tierManager(ctx, e.res.System(ctx).GetAcme())
+	return e.tierManager(ctx, e.res.System(ctx).GetAcme(), settings.ACMEStanding{Configured: true, InstanceAWS: true})
+}
+
+// Org or portal account, nil when unreadable or off
+func (e *Engine) scopedManager(ctx context.Context, scope v1.SettingsScopeType, id string) *acmeManager {
+	eff, standing, err := e.res.ScopedACME(ctx, scope, id)
+	if err != nil {
+		return nil
+	}
+	return e.tierManager(ctx, eff, standing)
 }
 
 // Enabled stays a system only kill switch
 func (e *Engine) portalManager(ctx context.Context, portalID string) *acmeManager {
-	return e.tierManager(ctx, e.res.Portal(ctx, portalID).GetAcme())
+	return e.scopedManager(ctx, v1.SettingsScopeType_SETTINGS_SCOPE_TYPE_PORTAL, portalID)
 }
 
 // Org tier account, nil when acme is off
 func (e *Engine) orgManager(ctx context.Context, orgID string) *acmeManager {
-	return e.tierManager(ctx, e.res.Org(ctx, orgID).GetAcme())
+	return e.scopedManager(ctx, v1.SettingsScopeType_SETTINGS_SCOPE_TYPE_ORG, orgID)
 }
 
 // Portal and org claiming host, empty for instance

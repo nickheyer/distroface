@@ -169,6 +169,7 @@ enum DNSProvider {
   DNS_PROVIDER_UNSPECIFIED = 0;
   DNS_PROVIDER_RFC2136 = 1; // Dynamic updates signed with a tsig key
   DNS_PROVIDER_CLOUDFLARE = 2; // Cloudflare api token
+  DNS_PROVIDER_ROUTE53 = 3; // Aws route53 hosted zone
 }
 
 // Acme certs from external ca, org and portal scopes override
@@ -187,6 +188,8 @@ message ACMESettings {
   bool eab_hmac_key_set = 12; // Output only
   optional string ca_bundle = 13; // Pem roots trusted for the directory, empty uses system roots
   optional int32 renew_interval_minutes = 14; // System only, gap between renewal sweeps
+  optional bool inheritable = 15; // System only, orgs and portals may use this setup
+  optional bool modifiable = 16; // System only, orgs and portals may override inherited fields
 }
 
 // Dns-01 publishing, the tier setting provider owns the block
@@ -201,6 +204,11 @@ message ACMEDNSSettings {
   bool api_token_set = 8; // Output only
   repeated string resolvers = 9; // Nameservers that confirm the record, empty uses system dns
   optional int32 propagation_timeout_seconds = 10; // Zero skips the wait
+  optional string access_key_id = 11; // Route53 key, empty uses the instance aws environment
+  optional string secret_access_key = 12; // Write only, reads redact
+  bool secret_access_key_set = 13; // Output only
+  optional string region = 14; // Route53 signing region, empty means us-east-1
+  optional string hosted_zone_id = 15; // Route53 zone, empty finds it by name
 }
 
 // Instance certificate authority exposure, system only

@@ -223,11 +223,13 @@ func TestACMESealing(t *testing.T) {
 	r := NewResolver(store, nil)
 	sys, org := v1.SettingsScopeType_SETTINGS_SCOPE_TYPE_SYSTEM, v1.SettingsScopeType_SETTINGS_SCOPE_TYPE_ORG
 	if _, err := r.Update(ctx, sys, "", &v1.Settings{Acme: &v1.ACMESettings{
-		Email:      proto.String("sys@example.com"),
-		AccountKey: proto.String("sys-key"),
-		EabKeyId:   proto.String("sys-kid"),
-		EabHmacKey: proto.String("sys-mac"),
-		Challenge:  v1.ACMEChallengeType_ACME_CHALLENGE_TYPE_DNS_01.Enum(),
+		Email:       proto.String("sys@example.com"),
+		AccountKey:  proto.String("sys-key"),
+		EabKeyId:    proto.String("sys-kid"),
+		EabHmacKey:  proto.String("sys-mac"),
+		Challenge:   v1.ACMEChallengeType_ACME_CHALLENGE_TYPE_DNS_01.Enum(),
+		Inheritable: proto.Bool(true),
+		Modifiable:  proto.Bool(true),
 		Dns: &v1.ACMEDNSSettings{
 			Provider:    v1.DNSProvider_DNS_PROVIDER_RFC2136.Enum(),
 			Server:      proto.String("ns.sys.example"),
@@ -235,6 +237,7 @@ func TestACMESealing(t *testing.T) {
 			TsigSecret:  proto.String("sys-tsig"),
 		},
 	}}, []string{"acme.email", "acme.account_key", "acme.eab_key_id", "acme.eab_hmac_key", "acme.challenge",
+		"acme.inheritable", "acme.modifiable",
 		"acme.dns.provider", "acme.dns.server", "acme.dns.tsig_key_name", "acme.dns.tsig_secret"}); err != nil {
 		t.Fatal(err)
 	}
@@ -280,6 +283,143 @@ func TestACMESealing(t *testing.T) {
 	}
 	if got := provFor(prov, "acme.account_key"); got != v1.SettingsTier_SETTINGS_TIER_DEFAULT {
 		t.Fatalf("dropped account key still credited to %v", got)
+	}
+}
+
+// The instance decides what the tiers below receive
+func TestACMESharing(t *testing.T) {
+	ctx := t.Context()
+	store := newMemStore()
+	store.portalOrg["p1"] = "o1"
+	r := NewResolver(store, nil)
+	sys, org, portal := v1.SettingsScopeType_SETTINGS_SCOPE_TYPE_SYSTEM, v1.SettingsScopeType_SETTINGS_SCOPE_TYPE_ORG, v1.SettingsScopeType_SETTINGS_SCOPE_TYPE_PORTAL
+	route53 := &v1.ACMEDNSSettings{Provider: v1.DNSProvider_DNS_PROVIDER_ROUTE53.Enum()}
+	if _, err := r.Update(ctx, sys, "", &v1.Settings{Acme: &v1.ACMESettings{
+		Email:        proto.String("sys@example.com"),
+		DirectoryUrl: proto.String("https://ca.sys.example/directory"),
+		Challenge:    v1.ACMEChallengeType_ACME_CHALLENGE_TYPE_DNS_01.Enum(),
+		Dns:          route53,
+	}}, []string{"acme.email", "acme.directory_url", "acme.challenge", "acme.dns.provider"}); err != nil {
+		t.Fatal(err)
+	}
+	toggle := func(inheritable, modifiable bool) {
+		t.Helper()
+		if _, err := r.Update(ctx, sys, "", &v1.Settings{Acme: &v1.ACMESettings{
+			Inheritable: proto.Bool(inheritable), Modifiable: proto.Bool(modifiable),
+		}}, []string{"acme.inheritable", "acme.modifiable"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	scoped := func(scope v1.SettingsScopeType, id string) (*v1.ACMESettings, ACMEStanding) {
+		t.Helper()
+		acme, standing, err := r.ScopedACME(ctx, scope, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return acme, standing
+	}
+	setOrg := func(acme *v1.ACMESettings, paths ...string) error {
+		_, err := r.Update(ctx, org, "o1", &v1.Settings{Acme: acme}, paths)
+		return err
+	}
+
+	// Off by default, nothing of the instance reaches a portal
+	a, standing := scoped(portal, "p1")
+	if a.GetEmail() != "" || a.GetDirectoryUrl() != "" || a.GetDns().GetProvider() != v1.DNSProvider_DNS_PROVIDER_UNSPECIFIED ||
+		a.GetChallenge() != v1.ACMEChallengeType_ACME_CHALLENGE_TYPE_UNSPECIFIED {
+		t.Fatalf("instance acme reached a portal with sharing off: %v", a)
+	}
+	if standing.Configured {
+		t.Fatal("a scope with nothing stored or inherited counts as configured")
+	}
+	if _, standing := scoped(sys, ""); !standing.Configured || !standing.InstanceAWS {
+		t.Fatalf("instance standing %+v", standing)
+	}
+	if err := setOrg(&v1.ACMESettings{Modifiable: proto.Bool(true)}, "acme.modifiable"); err == nil {
+		t.Fatal("an org wrote the instance sharing toggle")
+	}
+
+	// Keyless route53 of an org would sign as the instance
+	keyless := &v1.ACMESettings{Challenge: v1.ACMEChallengeType_ACME_CHALLENGE_TYPE_DNS_01.Enum(), Dns: route53}
+	if err := setOrg(keyless, "acme.challenge", "acme.dns.provider"); err == nil {
+		t.Fatal("keyless org route53 saved with sharing off")
+	}
+	toggle(true, false)
+	if err := setOrg(keyless, "acme.challenge", "acme.dns.provider"); err == nil {
+		t.Fatal("keyless org route53 saved without modifiable")
+	}
+
+	// Inheritable alone hands the setup down unchanged
+	a, standing = scoped(portal, "p1")
+	if a.GetEmail() != "sys@example.com" || a.GetDns().GetProvider() != v1.DNSProvider_DNS_PROVIDER_ROUTE53 {
+		t.Fatalf("inheritable did not hand the instance acme down: %v", a)
+	}
+	if !standing.Configured || !standing.InstanceAWS {
+		t.Fatalf("unchanged inherited setup standing %+v", standing)
+	}
+
+	// One own value makes the whole setup the org's
+	if err := setOrg(&v1.ACMESettings{Email: proto.String("org@example.com")}, "acme.email"); err != nil {
+		t.Fatal(err)
+	}
+	a, standing = scoped(portal, "p1")
+	if a.GetEmail() != "org@example.com" || a.GetDirectoryUrl() != "" || a.GetDns().GetProvider() != v1.DNSProvider_DNS_PROVIDER_UNSPECIFIED {
+		t.Fatalf("an org value rode on the unmodifiable instance acme: %v", a)
+	}
+	if !standing.Configured {
+		t.Fatal("an org with its own email counts as unconfigured")
+	}
+	if err := setOrg(&v1.ACMESettings{Dns: &v1.ACMEDNSSettings{HostedZoneId: proto.String("ZORG")}}, "acme.dns.hosted_zone_id"); err != nil {
+		t.Fatal(err)
+	}
+	if a, _ := scoped(org, "o1"); a.GetDns().GetProvider() != v1.DNSProvider_DNS_PROVIDER_UNSPECIFIED {
+		t.Fatalf("an org zone rode on the unmodifiable instance provider: %v", a)
+	}
+
+	// Modifiable layers org values over the instance ones
+	toggle(true, true)
+	a, standing = scoped(portal, "p1")
+	if a.GetEmail() != "org@example.com" || a.GetDirectoryUrl() != "https://ca.sys.example/directory" ||
+		a.GetDns().GetProvider() != v1.DNSProvider_DNS_PROVIDER_ROUTE53 || a.GetDns().GetHostedZoneId() != "ZORG" {
+		t.Fatalf("modifiable did not layer the org over the instance: %v", a)
+	}
+	if !standing.InstanceAWS {
+		t.Fatal("both toggles on still deny the instance aws environment")
+	}
+	if err := setOrg(keyless, "acme.challenge", "acme.dns.provider"); err != nil {
+		t.Fatalf("keyless org route53 with both toggles on: %v", err)
+	}
+
+	// Turning sharing off again strands the keyless block
+	toggle(false, false)
+	a, standing = scoped(org, "o1")
+	if a.GetDns().GetProvider() != v1.DNSProvider_DNS_PROVIDER_ROUTE53 || a.GetDirectoryUrl() != "" {
+		t.Fatalf("org values after sharing went off: %v", a)
+	}
+	if standing.InstanceAWS || !standing.Configured {
+		t.Fatalf("stranded keyless block standing %+v", standing)
+	}
+	if err := setOrg(&v1.ACMESettings{Dns: &v1.ACMEDNSSettings{
+		Provider: v1.DNSProvider_DNS_PROVIDER_ROUTE53.Enum(), AccessKeyId: proto.String("AKIAORG"), SecretAccessKey: proto.String("secret"),
+	}}, "acme.dns.provider", "acme.dns.access_key_id", "acme.dns.secret_access_key"); err != nil {
+		t.Fatalf("org route53 with its own keys: %v", err)
+	}
+}
+
+// File pins reach every tier whatever the toggles say
+func TestACMESharingKeepsPins(t *testing.T) {
+	ctx := t.Context()
+	pins := &v1.Settings{Acme: &v1.ACMESettings{DirectoryUrl: proto.String("https://internal-ca/dir")}}
+	r := NewResolver(newMemStore(), pins)
+	acme, standing, err := r.ScopedACME(ctx, v1.SettingsScopeType_SETTINGS_SCOPE_TYPE_ORG, "o1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if acme.GetDirectoryUrl() != "https://internal-ca/dir" {
+		t.Fatalf("pinned directory missing at org scope: %v", acme)
+	}
+	if standing.Configured {
+		t.Fatal("a pin alone counts as a configured org")
 	}
 }
 

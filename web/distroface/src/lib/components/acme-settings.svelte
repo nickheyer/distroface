@@ -60,6 +60,10 @@
 		tsigAlgorithm: 'acme.dns.tsig_algorithm',
 		tsigSecret: 'acme.dns.tsig_secret',
 		apiToken: 'acme.dns.api_token',
+		accessKeyId: 'acme.dns.access_key_id',
+		secretAccessKey: 'acme.dns.secret_access_key',
+		region: 'acme.dns.region',
+		hostedZoneId: 'acme.dns.hosted_zone_id',
 		resolvers: 'acme.dns.resolvers',
 		propagation: 'acme.dns.propagation_timeout_seconds'
 	} as const;
@@ -72,6 +76,10 @@
 		P.tsigAlgorithm,
 		P.tsigSecret,
 		P.apiToken,
+		P.accessKeyId,
+		P.secretAccessKey,
+		P.region,
+		P.hostedZoneId,
 		P.resolvers,
 		P.propagation
 	];
@@ -101,7 +109,8 @@
 	];
 	const providerOptions = [
 		{ value: DNSProvider.DNS_PROVIDER_RFC2136, label: 'RFC 2136 dynamic update' },
-		{ value: DNSProvider.DNS_PROVIDER_CLOUDFLARE, label: 'Cloudflare' }
+		{ value: DNSProvider.DNS_PROVIDER_CLOUDFLARE, label: 'Cloudflare' },
+		{ value: DNSProvider.DNS_PROVIDER_ROUTE53, label: 'AWS Route53' }
 	];
 
 	const parentIsOrg = $derived(parentScope?.type === SettingsScopeType.ORG);
@@ -114,6 +123,7 @@
 	let loadError = $state('');
 	let prov = $state<FieldProvenance[]>([]);
 	let inherited = $state<Settings | null>(null);
+	let inheritedProv = $state<FieldProvenance[]>([]);
 
 	const emailAct = new Act();
 	const directoryAct = new Act();
@@ -124,8 +134,10 @@
 
 	let email = $state('');
 	let savedEmail = $state('');
+	let effectiveEmail = $state('');
 	let directory = $state('');
 	let savedDirectory = $state('');
+	let effectiveDirectory = $state('');
 	let useAccountKey = $state(false);
 	let accountKey = $state('');
 	let accountKeySet = $state(false);
@@ -146,6 +158,11 @@
 	let tsigSecretSet = $state(false);
 	let apiToken = $state('');
 	let apiTokenSet = $state(false);
+	let accessKeyId = $state('');
+	let secretAccessKey = $state('');
+	let secretAccessKeySet = $state(false);
+	let region = $state('');
+	let hostedZoneId = $state('');
 	let resolvers = $state('');
 	let propagation = $state(120);
 
@@ -155,6 +172,23 @@
 	const help = (path: string, text: string) => (locked(path) ? 'Pinned by the config file' : text);
 
 	const acmeOff = $derived(!!parentScope && !inherited?.acme?.enabled);
+	// Instance toggles, passed through every tier
+	const shared = $derived(inherited?.acme?.inheritable ?? false);
+	const layered = $derived(shared && (inherited?.acme?.modifiable ?? false));
+	// Parent values that survive this scope storing its own
+	const sticky = (path: string) =>
+		!!parentScope && (layered || tierOf(inheritedProv, path) !== SettingsTier.SYSTEM);
+	const dnsFallback = $derived(!!inherited?.acme?.dns?.provider && sticky(P.provider));
+	// Keyless Route53 signs as the instance
+	const awsEnvironment = $derived(!parentScope || layered);
+	const inheritNote = $derived.by(() => {
+		if (!parentScope) return '';
+		if (layered) return `Empty fields inherit from the ${parentName}.`;
+		const org = parentIsOrg ? 'Empty fields inherit what the organization set itself. ' : '';
+		return shared
+			? `${org}The instance ACME configuration applies only while nothing is set below it, one value set here replaces it whole.`
+			: `${org}The instance does not share its ACME configuration.`;
+	});
 	// Credentials belong to whichever tier names the directory
 	const credentialsLocked = $derived(
 		!!parentScope && (deferred ? directory.trim() === '' : savedDirectory === '')
@@ -164,6 +198,7 @@
 	const secretKept = $derived(!(dnsInherited && ownDns));
 	const dns01 = $derived(challenge === ACMEChallengeType.ACME_CHALLENGE_TYPE_DNS_01);
 	const rfc2136 = $derived(provider === DNSProvider.DNS_PROVIDER_RFC2136);
+	const route53 = $derived(provider === DNSProvider.DNS_PROVIDER_ROUTE53);
 	const challengeOption = $derived(
 		challengeOptions.find((o) => o.value === challenge) ?? challengeOptions[0]
 	);
@@ -196,6 +231,10 @@
 			tsigAlgorithm,
 			tsigSecret,
 			apiToken,
+			accessKeyId,
+			secretAccessKey,
+			region,
+			hostedZoneId,
 			resolvers,
 			propagation
 		]);
@@ -206,7 +245,9 @@
 		const a = s.acme;
 		const d = a?.dns;
 		email = savedEmail = ownText(P.email, a?.email);
+		effectiveEmail = a?.email ?? '';
 		directory = savedDirectory = ownText(P.directory, a?.directoryUrl);
+		effectiveDirectory = a?.directoryUrl ?? '';
 		// Inherited credentials never apply to a directory set here
 		const own = !parentScope || overridden(P.directory) ? a : undefined;
 		accountKey = '';
@@ -219,8 +260,9 @@
 		caBundle = own?.caBundle ?? '';
 
 		challenge = a?.challenge ?? ACMEChallengeType.ACME_CHALLENGE_TYPE_UNSPECIFIED;
-		ownDns = overridden(P.provider);
-		dnsInherited = !!parentScope && !ownDns;
+		dnsInherited = !!parentScope && !overridden(P.provider);
+		// Nothing to fall back on means an own block
+		ownDns = overridden(P.provider) || (!!parentScope && !dnsFallback);
 		provider = d?.provider || DNSProvider.DNS_PROVIDER_RFC2136;
 		server = d?.server ?? '';
 		tsigKeyName = d?.tsigKeyName ?? '';
@@ -229,6 +271,11 @@
 		tsigSecretSet = d?.tsigSecretSet ?? false;
 		apiToken = '';
 		apiTokenSet = d?.apiTokenSet ?? false;
+		accessKeyId = d?.accessKeyId ?? '';
+		secretAccessKey = '';
+		secretAccessKeySet = d?.secretAccessKeySet ?? false;
+		region = d?.region ?? '';
+		hostedZoneId = d?.hostedZoneId ?? '';
 		resolvers = (d?.resolvers ?? []).join(', ');
 		propagation = d?.propagationTimeoutSeconds ?? 120;
 		seeded = snapshot();
@@ -245,6 +292,7 @@
 					: null
 			]);
 			inherited = parent?.settings ?? null;
+			inheritedProv = parent?.provenance ?? [];
 			// An owner not created yet starts from what it would inherit
 			const start = own ?? parent;
 			if (start?.settings) seed(start.settings, start.provenance);
@@ -302,9 +350,10 @@
 	function validationPatch(): Patch {
 		const acme: ACMEPatch = {};
 		const paths: string[] = [P.challenge];
-		const inheritedChallenge =
-			inherited?.acme?.challenge ?? ACMEChallengeType.ACME_CHALLENGE_TYPE_UNSPECIFIED;
-		if (!parentScope || challenge !== inheritedChallenge) acme.challenge = challenge;
+		const fallbackChallenge =
+			(sticky(P.challenge) ? inherited?.acme?.challenge : undefined) ??
+			ACMEChallengeType.ACME_CHALLENGE_TYPE_UNSPECIFIED;
+		if (!parentScope || challenge !== fallbackChallenge) acme.challenge = challenge;
 
 		if (dns01 && dnsLocked) {
 			paths.push(...DNS_PATHS);
@@ -317,19 +366,37 @@
 					.filter((r) => r !== ''),
 				propagationTimeoutSeconds: Math.max(0, Math.round(Number(propagation) || 0))
 			};
-			paths.push(P.provider, P.resolvers, P.propagation, P.server, P.tsigKeyName, P.tsigAlgorithm);
+			paths.push(
+				P.provider,
+				P.resolvers,
+				P.propagation,
+				P.server,
+				P.tsigKeyName,
+				P.tsigAlgorithm,
+				P.accessKeyId,
+				P.region,
+				P.hostedZoneId
+			);
+			// Blank secret of the chosen provider keeps its stored value
+			const kept: string[] = [];
 			if (rfc2136) {
 				dns.server = server.trim();
 				dns.tsigKeyName = tsigKeyName.trim();
 				if (tsigAlgorithm.trim()) dns.tsigAlgorithm = tsigAlgorithm.trim();
 				if (tsigSecret) dns.tsigSecret = tsigSecret;
-				paths.push(P.apiToken);
-				if (tsigSecret) paths.push(P.tsigSecret);
+				else kept.push(P.tsigSecret);
+			} else if (route53) {
+				if (accessKeyId.trim()) dns.accessKeyId = accessKeyId.trim();
+				if (region.trim()) dns.region = region.trim();
+				if (hostedZoneId.trim()) dns.hostedZoneId = hostedZoneId.trim();
+				if (secretAccessKey) dns.secretAccessKey = secretAccessKey;
+				// Stored secret leaves with its key id
+				else if (accessKeyId.trim()) kept.push(P.secretAccessKey);
 			} else {
 				if (apiToken) dns.apiToken = apiToken;
-				paths.push(P.tsigSecret);
-				if (apiToken) paths.push(P.apiToken);
+				else kept.push(P.apiToken);
 			}
+			paths.push(...[P.tsigSecret, P.apiToken, P.secretAccessKey].filter((p) => !kept.includes(p)));
 			acme.dns = dns;
 		}
 		return { acme, paths };
@@ -392,9 +459,9 @@
 		description={acmeOff
 			? 'ACME is turned off at the instance level, these values apply once an admin enables it.'
 			: deferred
-				? `Account this portal orders with. Empty fields inherit from the ${parentName}.`
+				? `Account this portal orders with. ${inheritNote}`
 				: parentScope
-					? `Account this scope orders with. Empty fields inherit from the ${parentName}, email and directory apply on blur.`
+					? `Account this scope orders with. ${inheritNote} Email and directory apply on blur.`
 					: 'Account certificates are ordered with. Email and directory apply on blur.'}
 	>
 		<FormField
@@ -403,7 +470,7 @@
 			span="half"
 			help={help(
 				P.email,
-				parentScope
+				sticky(P.email)
 					? `Empty inherits the ${parentName} value`
 					: 'Receives expiry notices from the CA'
 			)}
@@ -413,7 +480,7 @@
 			<Input
 				id="acme-email"
 				bind:value={email}
-				placeholder={inherited?.acme?.email || 'admin@example.com'}
+				placeholder={(!overridden(P.email) && effectiveEmail) || 'admin@example.com'}
 				disabled={emailAct.busy || locked(P.email)}
 				onblur={() => commitText(emailAct, P.email, 'email', email.trim())}
 				onkeydown={(e) => {
@@ -427,7 +494,7 @@
 			span="half"
 			help={help(
 				P.directory,
-				parentScope
+				sticky(P.directory)
 					? `Empty inherits the ${parentName} value`
 					: 'Empty uses Lets Encrypt production'
 			)}
@@ -438,7 +505,7 @@
 				id="acme-directory"
 				bind:value={directory}
 				class="font-mono"
-				placeholder={inherited?.acme?.directoryUrl ||
+				placeholder={(!overridden(P.directory) && effectiveDirectory) ||
 					'https://acme-v02.api.letsencrypt.org/directory'}
 				disabled={directoryAct.busy || locked(P.directory)}
 				onblur={() => commitText(directoryAct, P.directory, 'directoryUrl', directory.trim())}
@@ -581,7 +648,7 @@
 			</Select>
 		</FormField>
 		{#if dns01}
-			{#if parentScope}
+			{#if parentScope && dnsFallback}
 				<FormField
 					label="Own DNS provider"
 					layout="toggle"
@@ -659,6 +726,69 @@
 							placeholder={tsigSecretSet && secretKept ? 'Unchanged' : 'Secret'}
 							autocomplete="new-password"
 							disabled={locked(P.tsigSecret) || dnsLocked}
+						/>
+					</FormField>
+				{:else if route53}
+					<FormField
+						label="Access key ID"
+						id="acme-r53-key"
+						help={awsEnvironment
+							? 'Empty with an empty secret uses the AWS environment of the instance'
+							: 'IAM key allowed to change records in the zone'}
+						span="half"
+					>
+						<Input
+							id="acme-r53-key"
+							bind:value={accessKeyId}
+							class="font-mono"
+							autocomplete="off"
+							placeholder={awsEnvironment ? 'From the AWS environment' : 'AKIA...'}
+							disabled={locked(P.accessKeyId) || dnsLocked}
+						/>
+					</FormField>
+					<FormField
+						label="Secret access key"
+						id="acme-r53-secret"
+						help={secretAccessKeySet && secretKept
+							? 'A secret is stored, leave blank to keep it'
+							: 'Never shown again'}
+						span="half"
+					>
+						<PasswordInput
+							id="acme-r53-secret"
+							bind:value={secretAccessKey}
+							placeholder={secretAccessKeySet && secretKept ? 'Unchanged' : 'Secret'}
+							autocomplete="new-password"
+							disabled={locked(P.secretAccessKey) || dnsLocked}
+						/>
+					</FormField>
+					<FormField
+						label="Hosted zone ID"
+						id="acme-r53-zone"
+						help="Empty finds the zone by name, set it when a public and a private zone share the name"
+						span="half"
+					>
+						<Input
+							id="acme-r53-zone"
+							bind:value={hostedZoneId}
+							class="font-mono"
+							autocomplete="off"
+							placeholder="Z0123456789ABCDEFGHIJ"
+							disabled={locked(P.hostedZoneId) || dnsLocked}
+						/>
+					</FormField>
+					<FormField
+						label="Region"
+						id="acme-r53-region"
+						help="Empty uses the AWS environment, then us-east-1"
+						span="half"
+					>
+						<Input
+							id="acme-r53-region"
+							bind:value={region}
+							class="font-mono"
+							placeholder="us-east-1"
+							disabled={locked(P.region) || dnsLocked}
 						/>
 					</FormField>
 				{:else}

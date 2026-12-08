@@ -208,6 +208,16 @@ func acmeDNSRules(dns *v1.ACMEDNSSettings) error {
 		if strings.TrimSpace(dns.GetApiToken()) == "" {
 			return fmt.Errorf("cloudflare dns needs an api token with dns edit on the zone")
 		}
+	case v1.DNSProvider_DNS_PROVIDER_ROUTE53:
+		if (strings.TrimSpace(dns.GetAccessKeyId()) == "") != (strings.TrimSpace(dns.GetSecretAccessKey()) == "") {
+			return fmt.Errorf("route53 dns needs both the access key id and the secret access key, leave both empty to use the aws environment of this instance")
+		}
+		if zone := Route53ZoneID(dns.GetHostedZoneId()); !awsToken(zone, false) {
+			return fmt.Errorf("route53 hosted zone id %q must be the bare id such as Z0123456789ABCDEFGHIJ", zone)
+		}
+		if region := strings.TrimSpace(dns.GetRegion()); !awsToken(region, true) {
+			return fmt.Errorf("route53 region %q must be an aws region such as us-east-1", region)
+		}
 	default:
 		return fmt.Errorf("pick a dns provider before choosing the dns-01 challenge")
 	}
@@ -218,6 +228,38 @@ func acmeDNSRules(dns *v1.ACMEDNSSettings) error {
 	}
 	if dns.GetPropagationTimeoutSeconds() < 0 {
 		return fmt.Errorf("dns propagation timeout cannot be negative")
+	}
+	return nil
+}
+
+// Bare zone id without the api path prefix
+func Route53ZoneID(raw string) string {
+	return strings.TrimPrefix(strings.TrimSpace(raw), "/hostedzone/")
+}
+
+// Letters and digits, hyphens too when allowed
+func awsToken(s string, hyphen bool) bool {
+	for _, r := range s {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
+		case r == '-' && hyphen:
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// Keyless route53 below the instance needs both toggles
+func acmeStandingRules(paths []string, acme *v1.ACMESettings, standing ACMEStanding) error {
+	dns := acme.GetDns()
+	if standing.InstanceAWS || !Touched(paths, "acme.challenge", "acme.dns") ||
+		acme.GetChallenge() != v1.ACMEChallengeType_ACME_CHALLENGE_TYPE_DNS_01 ||
+		dns.GetProvider() != v1.DNSProvider_DNS_PROVIDER_ROUTE53 {
+		return nil
+	}
+	if strings.TrimSpace(dns.GetAccessKeyId()) == "" && strings.TrimSpace(dns.GetSecretAccessKey()) == "" {
+		return fmt.Errorf("route53 dns at this scope has no access key id and secret access key, it uses the aws environment of the instance only when the instance turns on acme.inheritable and acme.modifiable")
 	}
 	return nil
 }
