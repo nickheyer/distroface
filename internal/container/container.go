@@ -316,7 +316,7 @@ func New() (*App, error) {
 
 	// Portals decide https themselves, independent of the primary's mode
 	portalProxies.SetTLSConfig(certEngine.TLSConfig())
-	log.Info("TLS engine ready (mode=%v acme=%v)",
+	log.Info("TLS engine ready (mode=%v acme_auto=%v)",
 		resolver.System(ctx).GetTls().GetMode(), certEngine.ACMEEnabled(ctx))
 	certService := certs.NewService(store, enforcer, certEngine, resolver, log)
 	acmeServer := certs.NewACMEServer(certEngine)

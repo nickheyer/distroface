@@ -23,6 +23,8 @@ service CertificateService {
   rpc ApproveCertificateDomain(ApproveCertificateDomainRequest) returns (ApproveCertificateDomainResponse) {}
   // Requests immediate issuance for a target, blocks until done
   rpc IssueCertificate(IssueCertificateRequest) returns (IssueCertificateResponse) {}
+  // Checks the acme setup of a target, orders nothing
+  rpc VerifyACME(VerifyACMERequest) returns (VerifyACMEResponse) {}
   // Uploads pem tls material for the app, an org, an org ca, or a portal
   rpc UploadTLSCertificate(UploadTLSCertificateRequest) returns (UploadTLSCertificateResponse) {}
   // Removes uploaded tls material
@@ -79,6 +81,23 @@ enum CertState {
   CERT_STATE_PENDING = 2; // Source configured, certificate not servable yet
   CERT_STATE_READY = 3; // Handshakes serve a valid certificate
   CERT_STATE_ERROR = 4; // Source configured but handshakes will fail
+}
+
+// What one acme verification step looks at
+enum ACMECheckKind {
+  ACME_CHECK_KIND_UNSPECIFIED = 0;
+  ACME_CHECK_KIND_SETTINGS = 1; // Stored values are able to order at all
+  ACME_CHECK_KIND_DIRECTORY = 2; // Directory url answers with a directory document
+  ACME_CHECK_KIND_ACCOUNT = 3; // Account the directory knows or will register
+  ACME_CHECK_KIND_CHALLENGE = 4; // What answers the validation challenge
+}
+
+// Outcome of one acme verification step
+enum ACMECheckState {
+  ACME_CHECK_STATE_UNSPECIFIED = 0;
+  ACME_CHECK_STATE_PASSED = 1;
+  ACME_CHECK_STATE_FAILED = 2;
+  ACME_CHECK_STATE_SKIPPED = 3; // Not run, or only an order can tell
 }
 
 // Live certificate details read from the acme cache
@@ -203,6 +222,7 @@ message GetCertStatusResponse {
   repeated string problems = 3; // Human readable blockers, empty when ready
   TLSMaterialInfo serving_cert = 6; // Stored material details when the source uses uploads
   CertificateInfo acme_cert = 7; // Cached acme cert details when the source is acme
+  CertificateInfo stored_acme_cert = 8; // Acme certificate held for the hostname whatever the source
 }
 
 // Org scoped listing when org_id set, admins may pass empty for all
@@ -266,11 +286,37 @@ message IssueCertificateRequest {
     string domain_id = 1; // A registered certificate domain
     string portal_id = 2; // The portal's current hostname
   }
+  bool force = 3; // Orders again even when the stored certificate is current
 }
 
 // Certificate details after issuance
 message IssueCertificateResponse {
   CertificateInfo cert = 1;
+  bool ordered = 2; // False when the stored certificate was current and kept
+}
+
+// Unset target verifies the setup of the primary hostname
+message VerifyACMERequest {
+  // Whose acme setup is verified
+  oneof target {
+    string domain_id = 1; // A registered certificate domain
+    string portal_id = 2; // The portal's current hostname
+  }
+}
+
+// One step of an acme verification
+message ACMECheck {
+  ACMECheckKind kind = 1;
+  ACMECheckState state = 2;
+  string detail = 3; // What was found or why the step failed
+}
+
+// Steps in the order they ran
+message VerifyACMEResponse {
+  bool ok = 1; // No step failed
+  repeated ACMECheck checks = 2;
+  string hostname = 3; // Hostname the target resolved to
+  string directory_url = 4; // Directory the setup orders from
 }
 
 // Empty org_id signs from the app ca and needs a system admin,

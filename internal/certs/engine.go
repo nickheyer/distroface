@@ -68,6 +68,7 @@ type Engine struct {
 	certCache      map[string]*cachedKeyPair   // Parsed uploads keyed by scope target
 	leaves         map[string]*tls.Certificate // Org ca minted leaves keyed org plus host
 	issueErrs      map[string]issueFailure     // Last failed acme order per configured host
+	held           map[string]heldPair         // Stored acme pairs keyed issuer plus subject
 	challenge      *http.Server
 	challengeErr   string // Why the http-01 listener is not running
 	ready          readyCache
@@ -121,6 +122,7 @@ func NewEngine(store *stores.Store, res *settings.Resolver, portals PortalLookup
 		certCache: map[string]*cachedKeyPair{},
 		leaves:    map[string]*tls.Certificate{},
 		issueErrs: map[string]issueFailure{},
+		held:      map[string]heldPair{},
 	}
 	e.acmeLog = acmeLogger(log)
 	e.renewWake = make(chan struct{}, 1)
@@ -146,7 +148,7 @@ func (e *Engine) configForCert(cert certmagic.Certificate) (*certmagic.Config, e
 			return m.cfg, nil
 		}
 	}
-	return nil, fmt.Errorf("acme is disabled, no account manages %v", cert.Names)
+	return nil, fmt.Errorf("no acme account manages %v", cert.Names)
 }
 
 func (e *Engine) Policy() *HostnamePolicy {
@@ -184,6 +186,7 @@ func (e *Engine) InvalidateLocal() {
 	e.certCache = map[string]*cachedKeyPair{}
 	e.leaves = map[string]*tls.Certificate{}
 	e.managers = map[string]*acmeManager{}
+	e.held = map[string]heldPair{}
 	e.mu.Unlock()
 	e.ready.clear()
 	e.ReconcileChallengeServer()
@@ -193,6 +196,7 @@ func (e *Engine) InvalidateLocal() {
 	}
 }
 
+// Automatic issuance, manual orders work without it
 func (e *Engine) ACMEEnabled(ctx context.Context) bool {
 	return e.res.System(ctx).GetAcme().GetEnabled()
 }
@@ -331,6 +335,14 @@ func (e *Engine) selectCertificate(hello *tls.ClientHelloInfo) (*tls.Certificate
 	host := bareHost(hello.ServerName)
 	port := localPort(hello)
 
+	// Validation handshakes reach the solver whatever source serves
+	if challengeHello(hello) {
+		if m := e.managerForHost(ctx, host); m != nil {
+			return m.cfg.GetCertificateWithContext(ctx, hello)
+		}
+		return nil, fmt.Errorf("no acme client answers a challenge for %q", host)
+	}
+
 	var portal *TLSPortal
 	if host != "" && e.portals != nil {
 		if p, ok := e.portals.ResolveForTLS(host, port); ok {
@@ -350,7 +362,7 @@ func (e *Engine) selectCertificate(hello *tls.ClientHelloInfo) (*tls.Certificate
 		if m := e.portalManager(ctx, portal.ID); m != nil {
 			return e.acmeCertificate(ctx, m, hello)
 		}
-		return nil, fmt.Errorf("acme is disabled, no certificate for portal host %q", host)
+		return nil, fmt.Errorf("the acme directory url points at this instance, no certificate for portal host %q", host)
 	case v1.CertSource_CERT_SOURCE_ORG_CA:
 		return e.caLeaf(ctx, v1.TLSScope_TLS_SCOPE_ORG_CA, portal.OrgID, host)
 	case v1.CertSource_CERT_SOURCE_ORG_CERT:
@@ -391,7 +403,7 @@ func (e *Engine) appCertificate(ctx context.Context, hello *tls.ClientHelloInfo,
 		if m := e.defaultManager(ctx); m != nil {
 			return e.acmeCertificate(ctx, m, hello)
 		}
-		return nil, fmt.Errorf("acme is disabled, no app certificate for %q", host)
+		return nil, fmt.Errorf("the acme directory url points at this instance, no app certificate for %q", host)
 	case v1.CertSource_CERT_SOURCE_APP_CA:
 		return e.caLeaf(ctx, v1.TLSScope_TLS_SCOPE_APP_CA, "", e.primaryHost(ctx))
 	}

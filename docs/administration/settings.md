@@ -58,7 +58,7 @@ The response carries the stored rows and the new effective settings. Secrets suc
 
 ## Validation
 
-Updates are refused with the fix in the message when the effective result cannot work. Examples: a session timeout under 300 seconds, a token expiry under 60 seconds, an ssh port outside 1 to 65535 or one this host cannot bind, a built in runner concurrency outside 1 to 64, ACME enabled without an account email, ACME as the certificate source while issuance is off or the hostname is `localhost` or an ip, a challenge port equal to the main or ssh port, an ACME directory url pointing at this instance. See [TLS](tls.md) and [ACME](acme.md).
+Updates are refused with the fix in the message when the effective result cannot work. Examples: a session timeout under 300 seconds, a token expiry under 60 seconds, an ssh port outside 1 to 65535 or one this host cannot bind, a built in runner concurrency outside 1 to 64, ACME enabled without an account email, ACME as the certificate source while the hostname is `localhost` or an ip, a challenge port equal to the main or ssh port, an ACME directory url pointing at this instance or naming an account instead of a directory. See [TLS](tls.md) and [ACME](acme.md).
 
 ## Groups
 

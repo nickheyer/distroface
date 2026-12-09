@@ -230,6 +230,7 @@ var AuthenticatedOnlyProcedures = map[string]bool{
 	distrofacev1connect.CertificateServiceRemoveCertificateDomainProcedure:      true,
 	distrofacev1connect.CertificateServiceBulkRemoveCertificateDomainsProcedure: true,
 	distrofacev1connect.CertificateServiceIssueCertificateProcedure:             true,
+	distrofacev1connect.CertificateServiceVerifyACMEProcedure:                   true,
 	// System admin for app ca, org admin for org ca, checked in-service
 	distrofacev1connect.CertificateServiceSignCSRProcedure: true,
 }

@@ -36,6 +36,31 @@ func IssuableHost(host string) bool {
 	return net.ParseIP(host) == nil
 }
 
+// Second to last path segment of an account url
+var acmeAccountSegments = map[string]bool{"acct": true, "account": true, "accounts": true, "my-account": true}
+
+// Account urls end in an account segment and id
+func acmeAccountPath(path string) bool {
+	segs := strings.Split(strings.Trim(strings.ToLower(path), "/"), "/")
+	if len(segs) < 2 || !acmeAccountSegments[segs[len(segs)-2]] {
+		return false
+	}
+	last := segs[len(segs)-1]
+	return last != "directory" && last != "dir"
+}
+
+// Why a url cannot be a directory, nil otherwise
+func ACMEDirectoryProblem(dir string) error {
+	u, err := url.Parse(strings.TrimSpace(dir))
+	if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return fmt.Errorf("acme directory url must be an absolute http or https url, leave it empty for lets encrypt production")
+	}
+	if acmeAccountPath(u.Path) {
+		return fmt.Errorf("acme directory url %s is the url of an account, not a directory, set the directory document of the ca such as %s://%s/directory or leave it empty for lets encrypt production, an existing account is found by its account key alone", dir, u.Scheme, u.Host)
+	}
+	return nil
+}
+
 // Whether a masked path covers any of the fields
 func Touched(paths []string, fields ...string) bool {
 	for _, p := range paths {
@@ -52,10 +77,12 @@ func TLSRules(bindPort string) Validator {
 		acme := eff.GetAcme()
 		host := eff.GetServer().GetPublicHostname()
 		if dir := strings.TrimSpace(acme.GetDirectoryUrl()); dir != "" {
-			u, err := url.Parse(dir)
-			if Touched(paths, "acme.directory_url") && (err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https")) {
-				return fmt.Errorf("acme directory url must be an absolute http or https url, leave it empty for lets encrypt production")
+			if Touched(paths, "acme.directory_url") {
+				if err := ACMEDirectoryProblem(dir); err != nil {
+					return err
+				}
 			}
+			u, err := url.Parse(dir)
 			if err == nil && Touched(paths, "acme.directory_url", "server.public_hostname") && strings.EqualFold(u.Hostname(), BareHost(host)) {
 				return fmt.Errorf("acme directory url %s points at this instance, which cannot enroll with its own ca, use the instance ca or org ca certificate source instead", dir)
 			}
@@ -81,18 +108,9 @@ func TLSRules(bindPort string) Validator {
 				return fmt.Errorf("automatic issuance is on and needs an account email, turn it off before clearing the address")
 			}
 		}
-		if eff.GetTls().GetPrimarySource() == v1.CertSource_CERT_SOURCE_ACME {
-			if !acme.GetEnabled() {
-				if Touched(paths, "tls.primary_source") {
-					return fmt.Errorf("turn on automatic issuance under ACME client before choosing ACME as the certificate source")
-				}
-				if Touched(paths, "acme.enabled") {
-					return fmt.Errorf("the primary certificate source is ACME, choose another source before turning automatic issuance off")
-				}
-			}
-			if Touched(paths, "tls.primary_source", "server.public_hostname") && !IssuableHost(host) {
-				return fmt.Errorf("public hostname %q cannot receive a public certificate, set a dns name that is not localhost or an ip before using ACME", host)
-			}
+		if eff.GetTls().GetPrimarySource() == v1.CertSource_CERT_SOURCE_ACME &&
+			Touched(paths, "tls.primary_source", "server.public_hostname") && !IssuableHost(host) {
+			return fmt.Errorf("public hostname %q cannot receive a public certificate, set a dns name that is not localhost or an ip before using ACME", host)
 		}
 		if Touched(paths, "acme.renew_interval_minutes") && acme.GetRenewIntervalMinutes() < 1 {
 			return fmt.Errorf("acme renewal interval must be at least one minute")

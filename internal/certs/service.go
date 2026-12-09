@@ -38,16 +38,19 @@ type Service struct {
 	log      *logger.Logger
 	// Failed acme attempts burn shared ca quota, cap issuance per org
 	orgIssue *admin.Limiter
+	// Dry runs still dial directory and dns provider
+	orgVerify *admin.Limiter
 }
 
 func NewService(store *stores.Store, enforcer *rbac.Enforcer, engine *Engine, res *settings.Resolver, log *logger.Logger) *Service {
 	return &Service{
-		store:    store,
-		enforcer: enforcer,
-		engine:   engine,
-		res:      res,
-		log:      log,
-		orgIssue: admin.NewLimiter(5, time.Hour),
+		store:     store,
+		enforcer:  enforcer,
+		engine:    engine,
+		res:       res,
+		log:       log,
+		orgIssue:  admin.NewLimiter(5, time.Hour),
+		orgVerify: admin.NewLimiter(20, time.Hour),
 	}
 }
 
@@ -466,7 +469,9 @@ func (s *Service) GetCertStatus(ctx context.Context, req *v1.GetCertStatusReques
 		if err := s.requireSystemAdmin(ctx); err != nil {
 			return nil, err
 		}
-		return s.engine.AppStatus(ctx), nil
+		st := s.engine.AppStatus(ctx)
+		st.StoredAcmeCert = s.engine.StoredACMECert(ctx, s.engine.primaryHost(ctx))
+		return st, nil
 	}
 	org, err := s.requireOrgAdmin(ctx, msg.OrgId)
 	if err != nil {
@@ -482,7 +487,9 @@ func (s *Service) GetCertStatus(ctx context.Context, req *v1.GetCertStatusReques
 	if portal == nil || portal.OrgID != org.ID {
 		return nil, connect.Errorf(connect.CodeNotFound, "portal not found")
 	}
-	return s.engine.PortalStatus(ctx, portal), nil
+	st := s.engine.PortalStatus(ctx, portal)
+	st.StoredAcmeCert = s.engine.StoredACMECert(ctx, portal.Hostname)
+	return st, nil
 }
 
 func (s *Service) ListCertificateDomains(ctx context.Context, req *v1.ListCertificateDomainsRequest) (*v1.ListCertificateDomainsResponse, error) {
@@ -676,63 +683,95 @@ func (s *Service) ApproveCertificateDomain(ctx context.Context, req *v1.ApproveC
 	return &v1.ApproveCertificateDomainResponse{Domain: s.domainToProto(ctx, record, orgName)}, nil
 }
 
-func (s *Service) IssueCertificate(ctx context.Context, req *v1.IssueCertificateRequest) (*v1.IssueCertificateResponse, error) {
-	var domain, orgID string
-
-	switch target := req.Target.(type) {
-	case *v1.IssueCertificateRequest_DomainId:
-		record, err := s.store.GetCertificateDomain(ctx, target.DomainId)
+// Hostname and owning org behind a target
+func (s *Service) acmeTarget(ctx context.Context, domainID, portalID string) (domain, orgID string, err error) {
+	switch {
+	case domainID != "":
+		record, err := s.store.GetCertificateDomain(ctx, domainID)
 		if err != nil {
-			return nil, connect.NewError(connect.CodeInternal, err.Error()).WithCause(err)
+			return "", "", connect.NewError(connect.CodeInternal, err.Error()).WithCause(err)
 		}
 		if record == nil {
-			return nil, connect.Errorf(connect.CodeNotFound, "domain not found")
+			return "", "", connect.Errorf(connect.CodeNotFound, "domain not found")
 		}
 		if err := s.requireDomainAdmin(ctx, record); err != nil {
-			return nil, err
+			return "", "", err
 		}
 		domain = record.Domain
 		if record.OrgID != nil {
 			orgID = *record.OrgID
 		}
-	case *v1.IssueCertificateRequest_PortalId:
-		portal, err := s.store.GetRegistryPortal(ctx, target.PortalId)
+	case portalID != "":
+		portal, err := s.store.GetRegistryPortal(ctx, portalID)
 		if err != nil {
-			return nil, connect.NewError(connect.CodeInternal, err.Error()).WithCause(err)
+			return "", "", connect.NewError(connect.CodeInternal, err.Error()).WithCause(err)
 		}
 		if portal == nil {
-			return nil, connect.Errorf(connect.CodeNotFound, "portal not found")
+			return "", "", connect.Errorf(connect.CodeNotFound, "portal not found")
 		}
 		if _, err := s.requireOrgAdmin(ctx, portal.OrgID); err != nil {
-			return nil, err
+			return "", "", err
 		}
 		if portal.Hostname == "" {
-			return nil, connect.Errorf(connect.CodeFailedPrecondition, "portal has no hostname")
+			return "", "", connect.Errorf(connect.CodeFailedPrecondition, "portal has no hostname")
 		}
-		domain = bareHost(portal.Hostname)
-		orgID = portal.OrgID
+		domain, orgID = bareHost(portal.Hostname), portal.OrgID
 	default:
 		if err := s.requireSystemAdmin(ctx); err != nil {
-			return nil, err
+			return "", "", err
 		}
-		domain = s.engine.primaryHost(ctx)
+		return s.engine.primaryHost(ctx), "", nil
 	}
-
+	// Instance switch still gates everyone below system admin
+	if !s.engine.ACMEEnabled(ctx) && !s.isSystemAdmin(ctx) {
+		return "", "", connect.Errorf(connect.CodeFailedPrecondition,
+			"automatic issuance is off for this instance, until it is on only a system admin orders or verifies certificates")
+	}
 	if orgID != "" {
 		if err := s.engine.Policy().Allowed(ctx, domain, orgID); err != nil {
-			return nil, connect.NewError(connect.CodeFailedPrecondition, err.Error()).WithCause(err)
-		}
-		if allowed, _, resetAt := s.orgIssue.Take("org:" + orgID); !allowed {
-			return nil, connect.Errorf(connect.CodeResourceExhausted,
-				"issuance rate limit reached for this organization, retry in %s", time.Until(resetAt).Round(time.Second))
+			return "", "", connect.NewError(connect.CodeFailedPrecondition, err.Error()).WithCause(err)
 		}
 	}
+	return domain, orgID, nil
+}
 
-	info, err := s.engine.EnsureCertificate(ctx, domain)
+// Ca quota and outbound calls capped per org
+func orgLimited(limiter *admin.Limiter, orgID, what string) error {
+	if orgID == "" {
+		return nil
+	}
+	if allowed, _, resetAt := limiter.Take("org:" + orgID); !allowed {
+		return connect.Errorf(connect.CodeResourceExhausted,
+			"%s rate limit reached for this organization, retry in %s", what, time.Until(resetAt).Round(time.Second))
+	}
+	return nil
+}
+
+func (s *Service) IssueCertificate(ctx context.Context, req *v1.IssueCertificateRequest) (*v1.IssueCertificateResponse, error) {
+	domain, orgID, err := s.acmeTarget(ctx, req.GetDomainId(), req.GetPortalId())
+	if err != nil {
+		return nil, err
+	}
+	if err := orgLimited(s.orgIssue, orgID, "issuance"); err != nil {
+		return nil, err
+	}
+	info, ordered, err := s.engine.RequestCertificate(ctx, domain, req.Force)
 	if err != nil {
 		return nil, connect.NewError(connect.CodeUnavailable, fmt.Errorf("issuance failed: %w", err).Error())
 	}
-	s.log.Info("certificate issued for %s (expires %s)", domain, info.NotAfter.AsTime())
+	if ordered {
+		s.log.Info("certificate issued for %s (expires %s)", domain, info.NotAfter.AsTime())
+	}
+	return &v1.IssueCertificateResponse{Cert: info, Ordered: ordered}, nil
+}
 
-	return &v1.IssueCertificateResponse{Cert: info}, nil
+func (s *Service) VerifyACME(ctx context.Context, req *v1.VerifyACMERequest) (*v1.VerifyACMEResponse, error) {
+	domain, orgID, err := s.acmeTarget(ctx, req.GetDomainId(), req.GetPortalId())
+	if err != nil {
+		return nil, err
+	}
+	if err := orgLimited(s.orgVerify, orgID, "verification"); err != nil {
+		return nil, err
+	}
+	return s.engine.VerifyACME(ctx, domain), nil
 }

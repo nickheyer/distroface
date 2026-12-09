@@ -16,7 +16,7 @@ The image runs as uid 1000, keeps its data at `/app/data`, and exposes ports 808
 | --- | --- |
 | 8080 | Web UI, API, registry, git over http. TLS and cleartext share this port. |
 | 22 | Git over ssh, off until an admin enables it under Admin > Git. |
-| 80 | ACME http-01 challenge listener when automatic issuance is on, see [ACME](../administration/acme.md). |
+| 80 | ACME http-01 challenge listener when automatic issuance is on, a manual order binds it while it runs, see [ACME](../administration/acme.md). |
 
 Publish git ssh on another host port when 22 is taken and tell clone urls about it:
 

@@ -42,12 +42,10 @@ func TestTLSRules(t *testing.T) {
 			tlsCase(func(s *v1.Settings) { s.Acme.Enabled = proto.Bool(true) }), "turn it off"},
 		{"unrelated save ignores seeded inconsistency", sys, []string{"tls.mode"},
 			tlsCase(func(s *v1.Settings) { s.Acme.Enabled = proto.Bool(true) }), ""},
-		{"acme source needs acme on", sys, []string{"tls.primary_source"},
-			tlsCase(func(s *v1.Settings) { s.Tls.PrimarySource = v1.CertSource_CERT_SOURCE_ACME.Enum() }),
-			"turn on automatic issuance"},
-		{"acme off while primary is acme", sys, []string{"acme.enabled"},
-			tlsCase(func(s *v1.Settings) { s.Tls.PrimarySource = v1.CertSource_CERT_SOURCE_ACME.Enum() }),
-			"choose another source"},
+		{"acme source without automatic issuance passes", sys, []string{"tls.primary_source"},
+			tlsCase(func(s *v1.Settings) { s.Tls.PrimarySource = v1.CertSource_CERT_SOURCE_ACME.Enum() }), ""},
+		{"automatic issuance off under the acme source passes", sys, []string{"acme.enabled"},
+			tlsCase(func(s *v1.Settings) { s.Tls.PrimarySource = v1.CertSource_CERT_SOURCE_ACME.Enum() }), ""},
 		{"acme source needs issuable host", sys, []string{"tls.primary_source"},
 			tlsCase(func(s *v1.Settings) {
 				acmeOn(s)
@@ -71,6 +69,15 @@ func TestTLSRules(t *testing.T) {
 			}), "points at this instance"},
 		{"relative directory", sys, []string{"acme.directory_url"},
 			tlsCase(func(s *v1.Settings) { s.Acme.DirectoryUrl = proto.String("acme/directory") }), "absolute"},
+		{"account url as the directory", sys, []string{"acme.directory_url"},
+			tlsCase(func(s *v1.Settings) {
+				s.Acme.DirectoryUrl = proto.String("https://acme-v02.api.letsencrypt.org/acme/acct/3130609222")
+			}), "is the url of an account"},
+		{"stored account url ignored by unrelated saves", sys, []string{"acme.email"},
+			tlsCase(func(s *v1.Settings) {
+				s.Acme.Email = proto.String("ops@example.com")
+				s.Acme.DirectoryUrl = proto.String("https://acme-v02.api.letsencrypt.org/acme/acct/3130609222")
+			}), ""},
 		{"external directory passes", org, []string{"acme.directory_url"},
 			tlsCase(func(s *v1.Settings) {
 				s.Acme.DirectoryUrl = proto.String("https://acme-staging-v02.api.letsencrypt.org/directory")
@@ -246,6 +253,33 @@ func TestACMEAccountKeyPEM(t *testing.T) {
 	for _, bad := range []string{"", "not a key", string(public), base64.StdEncoding.EncodeToString([]byte("not der"))} {
 		if _, err := ACMEAccountKeyPEM(bad); err == nil {
 			t.Errorf("%q accepted as an account key", bad)
+		}
+	}
+}
+
+func TestACMEDirectoryProblem(t *testing.T) {
+	for _, dir := range []string{
+		"https://acme-v02.api.letsencrypt.org/directory",
+		"https://acme.zerossl.com/v2/DV90",
+		"https://ca.corp.example/acme/acme/directory",
+		"https://ca.corp.example/acme/account/directory",
+		"http://pebble.internal:14000/dir",
+		"https://vault.corp.example/v1/pki/acme/directory",
+	} {
+		if err := ACMEDirectoryProblem(dir); err != nil {
+			t.Errorf("directory %s refused: %v", dir, err)
+		}
+	}
+	for dir, want := range map[string]string{
+		"https://acme-v02.api.letsencrypt.org/acme/acct/3130609222": "https://acme-v02.api.letsencrypt.org/directory",
+		"https://acme.zerossl.com/v2/DV90/account/abc123":           "account",
+		"https://ca.corp.example/acme/acme/account/xyz/":            "account",
+		"http://pebble.internal:14000/my-account/1":                 "account",
+		"acme-v02.api.letsencrypt.org/directory":                    "absolute",
+		"ftp://ca.corp.example/directory":                           "absolute",
+	} {
+		if err := ACMEDirectoryProblem(dir); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("directory %s = %v, want an error naming %q", dir, err, want)
 		}
 	}
 }

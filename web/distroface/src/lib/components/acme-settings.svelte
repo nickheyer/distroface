@@ -457,7 +457,7 @@
 	<FormSection
 		title="ACME account"
 		description={acmeOff
-			? 'ACME is turned off at the instance level, these values apply once an admin enables it.'
+			? 'Automatic issuance is off at the instance level.'
 			: deferred
 				? `Account this portal orders with. ${inheritNote}`
 				: parentScope

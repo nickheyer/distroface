@@ -149,6 +149,7 @@ Manages TLS certificate domains and ACME issuance. System admins manage system s
 | BulkRemoveCertificateDomains | Removes multiple registered domains in one call |
 | ApproveCertificateDomain | Marks an org scoped domain as allowed to issue, system admin only |
 | IssueCertificate | Requests immediate issuance for a target, blocks until done |
+| VerifyACME | Checks the ACME setup of a target, orders nothing |
 | UploadTLSCertificate | Uploads PEM TLS material for the app, an org, an org CA, or a portal |
 | DeleteTLSCertificate | Removes uploaded TLS material |
 | GetTLSMaterial | Reports uploaded TLS material for the app, an org, or a portal |

@@ -6,7 +6,9 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"net"
 	"strconv"
@@ -26,6 +28,9 @@ import (
 
 // Longest one blocking order may run
 const issueTimeout = 5 * time.Minute
+
+// Stored pairs served without automation reread this often
+const heldTTL = time.Minute
 
 // One acme account at one directory with its challenge setup
 type acmeManager struct {
@@ -106,6 +111,8 @@ func (e *Engine) issuerTemplate(eff *v1.ACMESettings, instanceAWS bool) (certmag
 	if directory == "" {
 		directory = certmagic.LetsEncryptProductionCA
 	}
+	// Caught early so no order dials a non directory
+	directoryErr := settings.ACMEDirectoryProblem(directory)
 	challenge, challengePort := eff.GetChallenge(), strings.TrimSpace(eff.GetChallengePort())
 	tmpl := certmagic.ACMEIssuer{
 		CA:         directory,
@@ -124,6 +131,9 @@ func (e *Engine) issuerTemplate(eff *v1.ACMESettings, instanceAWS bool) (certmag
 	}
 	if port, err := strconv.Atoi(e.listenPort); err == nil {
 		tmpl.AltTLSALPNPort = port
+	}
+	if directoryErr != nil {
+		return tmpl, directoryErr
 	}
 	if id, mac := strings.TrimSpace(eff.GetEabKeyId()), strings.TrimSpace(eff.GetEabHmacKey()); id != "" && mac != "" {
 		tmpl.ExternalAccount = &acme.EAB{KeyID: id, MACKey: mac}
@@ -169,7 +179,7 @@ func (e *Engine) managerFor(eff *v1.ACMESettings, standing settings.ACMEStanding
 	m := &acmeManager{challenge: eff.GetChallenge()}
 	m.cfg = certmagic.New(e.magic, certmagic.Config{
 		Storage:  e.storage,
-		OnDemand: &certmagic.OnDemandConfig{DecisionFunc: e.hostPolicy},
+		OnDemand: &certmagic.OnDemandConfig{DecisionFunc: e.onDemandPolicy},
 		Logger:   e.acmeLog,
 		SubjectTransformer: func(ctx context.Context, name string) string {
 			return e.certSubject(ctx, m, name)
@@ -186,20 +196,28 @@ func (e *Engine) managerFor(eff *v1.ACMESettings, standing settings.ACMEStanding
 	return m
 }
 
-// Nil when acme is off or the directory is ours
+// Nil when the directory is this instance
 func (e *Engine) tierManager(ctx context.Context, eff *v1.ACMESettings, standing settings.ACMEStanding) *acmeManager {
-	if !eff.GetEnabled() || e.selfDirectory(ctx, eff.GetDirectoryUrl()) {
+	if e.selfDirectory(ctx, eff.GetDirectoryUrl()) {
 		return nil
 	}
 	return e.managerFor(eff, standing)
 }
 
-// System tier account, nil when acme is off
+// Handshakes order only while automatic issuance is on
+func (e *Engine) onDemandPolicy(ctx context.Context, host string) error {
+	if !e.ACMEEnabled(ctx) {
+		return fmt.Errorf("automatic issuance is off, %q is ordered only on request", host)
+	}
+	return e.hostPolicy(ctx, host)
+}
+
+// System tier account, nil when the directory is ours
 func (e *Engine) defaultManager(ctx context.Context) *acmeManager {
 	return e.tierManager(ctx, e.res.System(ctx).GetAcme(), settings.ACMEStanding{Configured: true, InstanceAWS: true})
 }
 
-// Org or portal account, nil when unreadable or off
+// Org or portal account, nil when unreadable
 func (e *Engine) scopedManager(ctx context.Context, scope v1.SettingsScopeType, id string) *acmeManager {
 	eff, standing, err := e.res.ScopedACME(ctx, scope, id)
 	if err != nil {
@@ -208,12 +226,12 @@ func (e *Engine) scopedManager(ctx context.Context, scope v1.SettingsScopeType, 
 	return e.tierManager(ctx, eff, standing)
 }
 
-// Enabled stays a system only kill switch
+// Portal tier account over its org and the instance
 func (e *Engine) portalManager(ctx context.Context, portalID string) *acmeManager {
 	return e.scopedManager(ctx, v1.SettingsScopeType_SETTINGS_SCOPE_TYPE_PORTAL, portalID)
 }
 
-// Org tier account, nil when acme is off
+// Org tier account over the instance
 func (e *Engine) orgManager(ctx context.Context, orgID string) *acmeManager {
 	return e.scopedManager(ctx, v1.SettingsScopeType_SETTINGS_SCOPE_TYPE_ORG, orgID)
 }
@@ -273,17 +291,96 @@ func (e *Engine) certSubject(ctx context.Context, m *acmeManager, host string) s
 	return host
 }
 
+// Validation handshake of a tls-alpn-01 order
+func challengeHello(hello *tls.ClientHelloInfo) bool {
+	return hello.ServerName != "" && len(hello.SupportedProtos) == 1 &&
+		hello.SupportedProtos[0] == acmez.ACMETLS1Protocol
+}
+
+type heldPair struct {
+	cert    *tls.Certificate // Nil when nothing is stored
+	checked time.Time
+}
+
+// Stored chain and key, nil when absent
+func (e *Engine) loadHeld(ctx context.Context, issuer, subject string) (*tls.Certificate, error) {
+	chain, err := e.storage.Load(ctx, certmagic.StorageKeys.SiteCert(issuer, subject))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	key, err := e.storage.Load(ctx, certmagic.StorageKeys.SitePrivateKey(issuer, subject))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	pair, err := tls.X509KeyPair(chain, key)
+	if err != nil {
+		return nil, fmt.Errorf("stored acme certificate for %s is unusable: %w", subject, err)
+	}
+	if pair.Leaf == nil {
+		if pair.Leaf, err = x509.ParseCertificate(pair.Certificate[0]); err != nil {
+			return nil, err
+		}
+	}
+	return &pair, nil
+}
+
+// Serves what the store holds and never orders
+func (e *Engine) heldCertificate(ctx context.Context, m *acmeManager, host string) (*tls.Certificate, error) {
+	// Unknown sni never costs a storage read
+	if err := e.hostPolicy(ctx, host); err != nil {
+		return nil, err
+	}
+	issuer, subject := m.issuer.IssuerKey(), e.certSubject(ctx, m, host)
+	key := issuer + "|" + subject
+	e.mu.Lock()
+	held, known := e.held[key]
+	e.mu.Unlock()
+	if !known || time.Since(held.checked) > heldTTL {
+		pair, err := e.loadHeld(ctx, issuer, subject)
+		// A failed reread keeps serving the last pair
+		if err != nil && !known {
+			return nil, err
+		}
+		if err == nil {
+			held = heldPair{cert: pair, checked: time.Now()}
+			e.mu.Lock()
+			e.held[key] = held
+			e.mu.Unlock()
+		}
+	}
+	if held.cert == nil {
+		return nil, fmt.Errorf("no acme certificate is stored for %q and automatic issuance is off, request one under ACME client", host)
+	}
+	if expiry := held.cert.Leaf.NotAfter; time.Now().After(expiry) {
+		return nil, fmt.Errorf("the stored acme certificate for %q expired %s and automatic issuance is off, request a new one under ACME client", host, expiry.Format("2006-01-02"))
+	}
+	return held.cert, nil
+}
+
+// Next handshake rereads the replaced pair from storage
+func (e *Engine) forgetCertificate(issuer, subject string) {
+	e.mu.Lock()
+	delete(e.held, issuer+"|"+subject)
+	e.mu.Unlock()
+	e.magic.RemoveManaged([]certmagic.SubjectIssuer{{Subject: subject, IssuerKey: issuer}})
+}
+
 // Handshake issuance with the outcome remembered per host
 func (e *Engine) acmeCertificate(ctx context.Context, m *acmeManager, hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
+	host := bareHost(hello.ServerName)
+	if !e.ACMEEnabled(ctx) {
+		return e.heldCertificate(ctx, m, host)
+	}
 	if m.err != nil {
 		return nil, m.err
 	}
 	cert, err := m.cfg.GetCertificateWithContext(ctx, hello)
-	// Challenge hellos are not an order outcome
-	if len(hello.SupportedProtos) == 1 && hello.SupportedProtos[0] == acmez.ACMETLS1Protocol {
-		return cert, err
-	}
-	host := bareHost(hello.ServerName)
 	if err == nil {
 		e.clearIssueFailure(host)
 		return cert, nil
@@ -297,36 +394,63 @@ func (e *Engine) acmeCertificate(ctx context.Context, m *acmeManager, hello *tls
 
 // Blocks until issued, renewed or failed
 func (e *Engine) EnsureCertificate(ctx context.Context, domain string) (*v1.CertificateInfo, error) {
+	info, _, err := e.RequestCertificate(ctx, domain, false)
+	return info, err
+}
+
+// Orders into the store, force replaces a current one
+func (e *Engine) RequestCertificate(ctx context.Context, domain string, force bool) (info *v1.CertificateInfo, ordered bool, err error) {
 	domain = bareHost(domain)
 	if !issuableHost(domain) {
-		return nil, fmt.Errorf("domain %q is not a publicly issuable hostname", domain)
+		return nil, false, fmt.Errorf("domain %q is not a publicly issuable hostname", domain)
 	}
 	m := e.managerForHost(ctx, domain)
 	if m == nil {
-		return nil, fmt.Errorf("acme is disabled or the directory url points back at this instance")
+		return nil, false, fmt.Errorf("the acme directory url points back at this instance, which cannot enroll with its own ca")
 	}
 	if m.err != nil {
-		return nil, m.err
+		return nil, false, m.err
 	}
 	if err := e.hostPolicy(ctx, domain); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	ctx, cancel := context.WithTimeout(ctx, issueTimeout)
 	defer cancel()
 	subject := e.certSubject(ctx, m, domain)
 	if strings.HasPrefix(subject, "*.") && !m.dns01() {
-		return nil, fmt.Errorf("wildcard %q needs the dns-01 challenge, a ca validates wildcards no other way", subject)
+		return nil, false, fmt.Errorf("wildcard %q needs the dns-01 challenge, a ca validates wildcards no other way", subject)
 	}
-	err := m.cfg.ObtainCertSync(ctx, subject)
+	before, _ := e.storedLeaf(ctx, m, domain)
+	err = m.cfg.ObtainCertSync(ctx, subject)
 	if err == nil {
-		err = m.cfg.RenewCertSync(ctx, subject, false)
+		// A first order is never repeated by force
+		err = m.cfg.RenewCertSync(ctx, subject, force && before != nil)
 	}
 	if err != nil {
 		e.recordIssueFailure(domain, err)
-		return nil, err
+		return nil, false, err
 	}
 	e.clearIssueFailure(domain)
-	return e.CertificateInfo(ctx, domain)
+	after, err := e.storedLeaf(ctx, m, domain)
+	if err != nil || after == nil {
+		return &v1.CertificateInfo{}, false, err
+	}
+	ordered = before == nil || before.SerialNumber.Cmp(after.SerialNumber) != 0
+	if ordered {
+		e.forgetCertificate(m.issuer.IssuerKey(), subject)
+		e.ready.clear()
+	}
+	return certInfoFromLeaf(after), ordered, nil
+}
+
+// Stored leaf serving the domain, nil when none
+func (e *Engine) storedLeaf(ctx context.Context, m *acmeManager, domain string) (*x509.Certificate, error) {
+	key := certmagic.StorageKeys.SiteCert(m.issuer.IssuerKey(), e.certSubject(ctx, m, domain))
+	data, err := e.store.GetACMECacheEntry(ctx, key)
+	if err != nil || data == nil {
+		return nil, err
+	}
+	return firstCertificate(data), nil
 }
 
 // Reads the stored chain without triggering issuance
@@ -340,14 +464,9 @@ func (e *Engine) CertificateInfo(ctx context.Context, domain string) (*v1.Certif
 	if m == nil {
 		return info, nil
 	}
-	key := certmagic.StorageKeys.SiteCert(m.issuer.IssuerKey(), e.certSubject(ctx, m, domain))
-	data, err := e.store.GetACMECacheEntry(ctx, key)
-	if err != nil || data == nil {
+	leaf, err := e.storedLeaf(ctx, m, domain)
+	if err != nil || leaf == nil {
 		return info, err
-	}
-	leaf := firstCertificate(data)
-	if leaf == nil {
-		return info, nil
 	}
 	return certInfoFromLeaf(leaf), nil
 }

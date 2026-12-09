@@ -1,6 +1,6 @@
 # ACME client
 
-DistroFace obtains certificates from an external ACME directory such as Let's Encrypt for the primary hostname, portal hostnames, and registered domains. Issued certificates are stored in the database and renewed automatically.
+DistroFace obtains certificates from an external ACME directory such as Let's Encrypt for the primary hostname, portal hostnames, and registered domains. Issued certificates are stored in the database. They are ordered and renewed automatically when automatic issuance is on, and by hand at any time, see [manual and automatic issuance](#manual-and-automatic-issuance).
 
 The client is configured under Admin > Network security > ACME client. Settings can be seeded with the `settings:` block or `DISTROFACE_SETTINGS_JSON` and pinned with `overrides:` or `DISTROFACE_OVERRIDES_JSON`, see [configuration](../getting-started/configuration.md).
 
@@ -8,9 +8,9 @@ The client is configured under Admin > Network security > ACME client. Settings 
 
 | Setting | Default | Description |
 | --- | --- | --- |
-| `acme.enabled` | `false` | Automatic issuance. System scope only |
+| `acme.enabled` | `false` | Automatic issuance on handshakes and by the renewal sweep. Off still allows manual orders. System scope only |
 | `acme.email` | empty | ACME account email, required before enabling |
-| `acme.directory_url` | empty | Directory URL, empty means Let's Encrypt production |
+| `acme.directory_url` | empty | URL of the CA's directory document, empty means Let's Encrypt production. Never the URL of an account |
 | `acme.challenge_port` | `80` | Cleartext port for http-01, empty disables http-01. System scope only |
 | `acme.redirect_http` | `true` | Challenge listener redirects other requests to https in HTTPS only mode. System scope only |
 | `acme.renew_interval_minutes` | `10` | Minutes between renewal sweeps, at least 1. System scope only |
@@ -156,7 +156,8 @@ An `acme.json` written by Traefik carries the account and the certificates of on
 - Wildcard. Register `Certificates[].domain.main`, for example `*.eng.example.com`, as a certificate domain, see [wildcard certificates](#wildcard-certificates).
 - Apex. Traefik puts the apex from `domain.sans` on the wildcard certificate. Here every certificate carries one name, so register `eng.example.com` as its own certificate domain when the instance serves it. It orders its own certificate over dns-01.
 - Scopes. Traefik serves every router from the one resolver. Here organization and portal hostnames use the system's account and Route53 setup only with `acme.inheritable` on, see [sharing the instance configuration](#sharing-the-instance-configuration).
-- Certificates. The stored certificates are not imported. The first handshake or Issue certificate orders fresh ones, and a still valid certificate can be uploaded as a manual certificate to bridge the gap.
+- Account URL. `Account.Registration.uri`, for example `https://acme-v02.api.letsencrypt.org/acme/acct/123`, goes nowhere. It is not the directory, the account is found by its key.
+- Certificates. The stored certificates are not imported. Request certificate orders fresh ones into the store while Traefik still serves, and a still valid certificate can be uploaded as a manual certificate to bridge the gap.
 
 ## Wildcard certificates
 
@@ -179,7 +180,7 @@ To order with an account that already exists, for example one created by another
 
 For a CA that requires external account binding, set `acme.eab_key_id` and `acme.eab_hmac_key` to the pair it issued.
 
-The directory URL is the CA's directory document, for example `https://acme-v02.api.letsencrypt.org/directory`. An account URL such as `.../acme/acct/123` is not a directory and fails with a 405.
+The directory URL is the CA's directory document, for example `https://acme-v02.api.letsencrypt.org/directory`. An account URL such as `https://acme-v02.api.letsencrypt.org/acme/acct/123` is not a directory. A CA answers a plain request for it with `HTTP 405 urn:ietf:params:acme:error:malformed - Method not allowed`, which is what the log showed when one was stored as the directory. Saving an account URL as `acme.directory_url` is refused. One stored by an earlier version or seeded from config is reported by the certificate status and by Verify configuration, and no order dials it.
 
 ## Private and isolated directories
 
@@ -209,9 +210,11 @@ docker run -p 80:80 -p 443:8080 -p 8080:8080 -v distroface:/app/data nickheyer/d
 
 1. Point DNS at the host, open `http://registry.example.com:8080` and sign in as the admin.
 2. Admin > Network security: set the public hostname to `registry.example.com`, no port when clients use 443.
-3. ACME client: set the account email, leave the directory empty, keep the challenge port at 80, then turn on automatic issuance.
-4. Certificate source: pick ACME and press Issue certificate. The first https handshake also issues.
-5. Listener mode: HTTPS only once the status reads ready. Redirects start when the certificate is ready, see [TLS](tls.md).
+3. ACME client: set the account email, leave the directory empty, keep the challenge port at 80.
+4. ACME certificate: press Verify configuration, then Request certificate. The certificate lands in the store while the current source keeps serving.
+5. Certificate source: pick ACME. The stored certificate serves from the next handshake.
+6. ACME client: turn on automatic issuance to have it renewed without a hand. Left off, Reissue certificate renews it.
+7. Listener mode: HTTPS only once the status reads ready. Redirects start when the certificate is ready, see [TLS](tls.md).
 
 The same deployment as config:
 
@@ -234,7 +237,7 @@ Saves that cannot work are rejected with the fix in the message.
 
 - `acme.enabled` on without an `acme.email`, or clearing the email while issuance is on.
 - `acme.email` that is not an email address.
-- `acme.directory_url` that is not an absolute http or https URL, or points at this instance.
+- `acme.directory_url` that is not an absolute http or https URL, points at this instance, or is the URL of an account such as `.../acme/acct/123`.
 - `acme.challenge` set to dns-01 without a provider, RFC 2136 without a nameserver or a base64 TSIG key, Cloudflare without an API token, Route53 with one half of the key pair.
 - Route53 at org or portal scope with no key pair of its own, unless `acme.inheritable` and `acme.modifiable` are both on.
 - `acme.inheritable` or `acme.modifiable` at org or portal scope.
@@ -242,7 +245,6 @@ Saves that cannot work are rejected with the fix in the message.
 - `acme.challenge` set to http-01 while `acme.challenge_port` is empty.
 - `acme.renew_interval_minutes` below 1.
 - `acme.account_key` that is not a PEM, base64 DER or JWK private key, an `acme.ca_bundle` with no certificate, one half of the external account binding without the other.
-- `tls.primary_source` set to ACME while issuance is off, or turning issuance off while ACME is the source.
 - `tls.primary_source` set to ACME while the public hostname is `localhost`, an ip, or has no dot.
 - `acme.challenge_port` equal to the main listener port, the git ssh port, or the port of an enabled portal.
 
@@ -264,9 +266,47 @@ curl -X POST https://registry.example.com/distroface.v1.CertificateService/AddCe
 
 `CertificateService.ListCertificateDomains` lists registrations with the live certificate details, `pendingOnly` narrows to unapproved ones. Deleting a portal or changing its hostname releases the org's registration when no other portal of the org serves it.
 
+## Manual and automatic issuance
+
+`acme.enabled` is the automatic issuance switch and nothing else. The account, the challenge and the DNS provider work without it, and so does ACME as a certificate source.
+
+| | Automatic issuance on | Automatic issuance off |
+| --- | --- | --- |
+| First certificate | Ordered by the first handshake, the sweep, or by hand | Ordered by hand only |
+| Renewal | Handshakes and the sweep renew inside the renewal window | Reissue certificate or `IssueCertificate` with `force` |
+| Handshake with a stored certificate | Served | Served until it expires |
+| Handshake with none stored | Orders one | Refused, nothing is ordered |
+| Cleartext http-01 listener | Runs on `acme.challenge_port` | Stopped, an order binds the port while it runs |
+
+- Ordering never depends on the certificate source. Request certificate under Admin > Network security > ACME certificate puts a real certificate for the primary hostname in the store while the config file pair, an uploaded certificate or the instance CA keeps serving. Switching the source to ACME serves the stored certificate from the next handshake, with no new order.
+- With automatic issuance off nothing renews. The status reads error once the stored certificate expires, and the source option says so beforehand.
+- With automatic issuance off an instance rereads the store once a minute, so a certificate ordered on another instance serves there within a minute.
+- With automatic issuance off only system admins order or verify. Org admins get a message naming the switch, the same reach the switch had before.
+- Behind several instances a manual http-01 order is answered only by the instance that runs it. Use tls-alpn-01 or dns-01 there, or turn automatic issuance on so every instance runs the challenge listener.
+
+## Verifying the configuration
+
+Verify configuration under Admin > Network security > ACME certificate, or `CertificateService.VerifyACME`, checks the saved setup of a target and orders nothing. It needs neither automatic issuance nor ACME as the source. The target is the same as for `IssueCertificate`.
+
+| Step | What runs |
+| --- | --- |
+| Settings | The stored values are able to order. Catches an account URL stored as the directory, dns-01 without a provider, a wildcard without dns-01 and a hostname nothing configures |
+| Directory | Fetches `acme.directory_url` with `acme.ca_bundle` trusted and expects a directory document. Reports when the CA requires external account binding |
+| Account | With `acme.account_key` set, asks the directory for the account of that key and never registers one. Without a key the step is not checked, the first order registers the account |
+| Challenge | Under dns-01, publishes a throwaway TXT record at `_acme-challenge.<name>` through the DNS provider, waits for it the way an order does, and removes it. Under http-01 and tls-alpn-01 it reports what answers and where the CA connects, and fails when the challenge port cannot be bound |
+
+Each step reports passed, failed or not checked with a line of detail, and `ok` is true when none failed. Reachability of ports 80 and 443 from the CA is confirmed only by a real order, so those steps read not checked rather than passed. The dns-01 step exercises the provider credentials, the hosted zone lookup and the propagation wait, which is everything dns-01 needs short of the CA. Org targets are limited to twenty verifications per organization per hour.
+
+```bash
+curl -X POST https://registry.example.com/distroface.v1.CertificateService/VerifyACME \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -d '{}'
+```
+
 ## Issuing on demand
 
-`CertificateService.IssueCertificate` orders a certificate and blocks until the CA answers, at most five minutes. A hostname covered by a wildcard orders the wildcard. The target is a `domainId`, a `portalId` for the portal's current hostname, or empty for the primary hostname. Org targets are limited to five issuances per organization per hour. The UI buttons Issue certificate and Provision now call this RPC.
+`CertificateService.IssueCertificate` orders a certificate into the store and blocks until the CA answers, at most five minutes. It works whatever the certificate source is and whether or not automatic issuance is on. A hostname covered by a wildcard orders the wildcard. The target is a `domainId`, a `portalId` for the portal's current hostname, or empty for the primary hostname. Org targets are limited to five issuances per organization per hour. The UI buttons Request certificate, Reissue certificate, Issue certificate and Provision now call this RPC.
+
+A stored certificate that is still outside its renewal window is kept and the response says `ordered: false`. `force: true` orders a replacement anyway, which is what Reissue certificate sends. Every forced order counts against the rate limits of the CA.
 
 ```bash
 curl -X POST https://registry.example.com/distroface.v1.CertificateService/IssueCertificate \
@@ -278,7 +318,7 @@ The response carries the issuer, validity window, and SANs. A failed order retur
 
 ## Renewal
 
-Certificates renew in two ways.
+With automatic issuance on, certificates renew in two ways. With it off neither runs, see [manual and automatic issuance](#manual-and-automatic-issuance).
 
 - A handshake for a hostname whose certificate is inside its renewal window triggers a new order.
 - A background sweep runs at startup, after every settings change, and then every `acme.renew_interval_minutes`. It covers the primary hostname when its source is ACME, every enabled portal with the ACME source, and every approved domain. A hostname with a current certificate costs one storage read and no order. A hostname whose order failed is retried at most once an hour, which stays inside the failed validation limits of public CAs. With a shared cache configured one instance holds the `cert-renewal` lease at a time, see [cache](../getting-started/cache.md).
@@ -287,6 +327,6 @@ The default of 10 minutes is the check interval of the ACME client library and s
 
 The renewal window follows the certificate rather than a fixed number of days. It opens when the CA's renewal information says so, and otherwise in the last third of the certificate's lifetime. A 90 day certificate renews with about 30 days left and a 24 hour certificate from a private CA renews with about 8 hours left.
 
-Deferred renewals are logged with the reason. The ACME client's own log lines, including orders, challenges and handshakes refused for hostnames nothing configures, go to the application log at info level and above. An expired certificate reads as pending with `renewal happens on the next handshake`, or as an error when the last attempt failed.
+Deferred renewals are logged with the reason. The ACME client's own log lines, including orders, challenges and handshakes refused for hostnames nothing configures, go to the application log at info level and above. An expired certificate reads as pending with `renewal happens on the next handshake`, or as an error when the last attempt failed or automatic issuance is off.
 
 Certificates issued before this storage layout are carried over on the first sweep and keep serving without a new order.

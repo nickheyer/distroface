@@ -14,7 +14,8 @@
 	import CertMaterialRow from '$lib/components/cert-material-row.svelte';
 	import CertUploadPanel from '$lib/components/cert-upload-panel.svelte';
 	import AcmeSettings from '$lib/components/acme-settings.svelte';
-	import { Loader } from '$lib/icons';
+	import ConfirmDialog from '$lib/components/confirm-dialog.svelte';
+	import { CheckCircle, CircleMinus, Loader, RefreshCw, XCircle } from '$lib/icons';
 	import { rpcClient, silentCallOptions } from '$lib/api/rpc-client';
 	import { authStore } from '$lib/stores/auth.svelte';
 	import { Act, errText } from '$lib/act.svelte';
@@ -34,11 +35,14 @@
 		type Settings
 	} from '$lib/proto/distroface/v1/settings_pb';
 	import {
+		ACMECheckKind,
+		ACMECheckState,
 		CertSource,
 		CertState,
 		TLSScope,
 		type GetCertStatusResponse,
-		type GetTLSMaterialResponse
+		type GetTLSMaterialResponse,
+		type VerifyACMEResponse
 	} from '$lib/proto/distroface/v1/certificate_pb';
 
 	let eff = $state<Settings | null>(null);
@@ -68,9 +72,21 @@
 	const acmePortAct = new Act();
 	const acmeRenewAct = new Act();
 	const appCertAct = new Act();
-	const issueAppAct = new Act();
+	const requestAct = new Act();
+	const verifyAct = new Act();
 
 	let uploadOpen = $state(false);
+	let reissueOpen = $state(false);
+	let verifyResult = $state<VerifyACMEResponse | null>(null);
+	let requestNote = $state('');
+
+	const checkLabels: Record<ACMECheckKind, string> = {
+		[ACMECheckKind.ACME_CHECK_KIND_UNSPECIFIED]: 'Check',
+		[ACMECheckKind.ACME_CHECK_KIND_SETTINGS]: 'Settings',
+		[ACMECheckKind.ACME_CHECK_KIND_DIRECTORY]: 'Directory',
+		[ACMECheckKind.ACME_CHECK_KIND_ACCOUNT]: 'Account',
+		[ACMECheckKind.ACME_CHECK_KIND_CHALLENGE]: 'Challenge'
+	};
 
 	const sourceOptions = [CertSource.CONFIG, CertSource.MANUAL, CertSource.APP_CA, CertSource.ACME];
 	const modeOptions: { value: TLSMode; label: string; help: string }[] = [
@@ -106,6 +122,23 @@
 	const primaryHostname = $derived(eff?.server?.publicHostname ?? '');
 	const primaryHealth = $derived(certHealth(certStatus?.acmeCert));
 	const primaryBadge = $derived(certStateBadge(certStatus?.state));
+	// Held by the acme client whatever source serves
+	const storedCert = $derived(certStatus?.storedAcmeCert);
+	const storedHealth = $derived(certHealth(storedCert));
+	const storedUsable = $derived(storedHealth.issued && !storedHealth.expired);
+	const dnsChallenge = $derived(
+		eff?.acme?.challenge === ACMEChallengeType.ACME_CHALLENGE_TYPE_DNS_01
+	);
+	const acmeSourceNote = $derived.by(() => {
+		if (storedUsable) {
+			return acmeEnabled
+				? 'Serves the stored ACME certificate and renews it automatically.'
+				: 'Serves the stored ACME certificate. Automatic issuance is off, reissue it under ACME certificate before it expires.';
+		}
+		return acmeEnabled
+			? 'No usable certificate is stored yet. The first handshake orders one, or request it under ACME certificate.'
+			: 'No usable certificate is stored and automatic issuance is off. Request one under ACME certificate.';
+	});
 
 	const acmeSwitchHelp = $derived.by(() => {
 		const challenge = eff?.acme?.challenge;
@@ -250,10 +283,24 @@
 		]);
 	}
 
-	function issueApp() {
-		issueAppAct.run(async () => {
-			await rpcClient.certificate.issueCertificate({}, silentCallOptions);
-			await load();
+	// Dry run against the saved settings, orders nothing
+	function verifyAcme() {
+		verifyResult = null;
+		verifyAct.run(async () => {
+			verifyResult = await rpcClient.certificate.verifyACME({}, silentCallOptions);
+		});
+	}
+
+	// Real order, force replaces a current certificate
+	function requestCert(force: boolean) {
+		reissueOpen = false;
+		requestNote = '';
+		requestAct.run(async () => {
+			const resp = await rpcClient.certificate.issueCertificate({ force }, silentCallOptions);
+			requestNote = resp.ordered
+				? `Issued, valid until ${certDate(resp.cert)}`
+				: `Still current until ${certDate(resp.cert)}, nothing was ordered`;
+			await loadStatus();
 		});
 	}
 
@@ -416,50 +463,13 @@
 											</p>
 										{/if}
 									{:else if option === CertSource.ACME}
-										{#if !acmeEnabled}
-											<div class="flex flex-wrap items-center gap-3">
-												<p class="text-sm text-warning">ACME is off</p>
-												<Button
-													variant="outline"
-													size="sm"
-													disabled={acmeSwitchAct.busy || locked('acme.enabled')}
-													onclick={() => setAcmeEnabled(true)}
-												>
-													{#if acmeSwitchAct.busy}
-														<Loader class="animate-spin" />
-													{:else}
-														Turn on ACME
-													{/if}
-												</Button>
-												{#if acmeSwitchAct.error}
-													<p class="text-sm text-destructive">{acmeSwitchAct.error}</p>
-												{/if}
-											</div>
-										{:else}
-											<div class="flex items-center gap-3">
-												<Button
-													variant="outline"
-													size="sm"
-													disabled={issueAppAct.busy}
-													onclick={issueApp}
-												>
-													{#if issueAppAct.busy}
-														<Loader class="animate-spin" />
-													{:else}
-														{primaryHealth.issued ? 'Renew certificate' : 'Issue certificate'}
-													{/if}
-												</Button>
-												{#if issueAppAct.error}
-													<p class="text-sm text-destructive">{issueAppAct.error}</p>
-												{:else if issueAppAct.saved}
-													<p class="text-sm text-success">Issued</p>
-												{:else if !primaryHealth.issued}
-													<p class="text-sm text-muted-foreground">
-														Also issues on the first handshake
-													</p>
-												{/if}
-											</div>
-										{/if}
+										<p
+											class="text-sm {storedUsable || acmeEnabled
+												? 'text-muted-foreground'
+												: 'text-warning'}"
+										>
+											{acmeSourceNote}
+										</p>
 									{/if}
 								</div>
 							{/if}
@@ -471,7 +481,7 @@
 
 		<FormSection
 			title="ACME client"
-			description="Automatic certificates from an external CA. HTTP-01 and TLS-ALPN-01 need the CA to reach the public hostname on port 80 or 443, DNS-01 needs neither."
+			description="Certificates from an external CA. HTTP-01 and TLS-ALPN-01 need the CA to reach the public hostname on port 80 or 443, DNS-01 needs neither. Automatic issuance is optional, certificates can also be requested by hand below."
 		>
 			<FormField
 				label="Automatic issuance"
@@ -569,6 +579,108 @@
 		</FormSection>
 
 		<AcmeSettings scope={systemScope} onsaved={refresh} />
+
+		<FormSection
+			title="ACME certificate"
+			description="Checks the saved ACME configuration and orders a certificate for the primary hostname into the store. Neither needs ACME as the certificate source or automatic issuance. A stored certificate is served once ACME is the source."
+		>
+			<div class="flex items-start justify-between gap-4 rounded-lg border px-4 py-3">
+				<div class="min-w-0 space-y-1">
+					<code class="code-inline block w-fit">{primaryHostname || '-'}</code>
+					<p class="text-xs text-muted-foreground">
+						{#if storedCert}
+							Stored certificate from {storedCert.issuer || 'the CA'}, valid until
+							{certDate(storedCert)}{primarySource === CertSource.ACME
+								? ''
+								: ', not served while another source is selected'}
+						{:else}
+							No ACME certificate is stored for this hostname
+						{/if}
+					</p>
+				</div>
+				{#if storedHealth.issued}
+					<Badge variant={certHealthVariant(storedHealth.tone)} class="shrink-0">
+						{storedHealth.label}
+					</Badge>
+				{/if}
+			</div>
+
+			{#if verifyResult}
+				<ul class="space-y-2.5 rounded-lg border px-4 py-3">
+					{#each verifyResult.checks as check (check.kind)}
+						<li class="flex items-start gap-2.5">
+							{#if check.state === ACMECheckState.ACME_CHECK_STATE_PASSED}
+								<CheckCircle class="mt-0.5 size-4 shrink-0 text-success" />
+							{:else if check.state === ACMECheckState.ACME_CHECK_STATE_FAILED}
+								<XCircle class="mt-0.5 size-4 shrink-0 text-destructive" />
+							{:else}
+								<CircleMinus class="mt-0.5 size-4 shrink-0 text-muted-foreground" />
+							{/if}
+							<div class="min-w-0">
+								<p class="text-sm">
+									{checkLabels[check.kind]}
+									{#if check.state === ACMECheckState.ACME_CHECK_STATE_SKIPPED}
+										<span class="text-xs text-muted-foreground">not checked</span>
+									{/if}
+								</p>
+								<p class="text-xs wrap-break-word text-muted-foreground">{check.detail}</p>
+							</div>
+						</li>
+					{/each}
+				</ul>
+			{/if}
+
+			{#snippet footer()}
+				<Button variant="outline" disabled={verifyAct.busy || requestAct.busy} onclick={verifyAcme}>
+					{#if verifyAct.busy}
+						<Loader class="animate-spin" />
+					{/if}
+					Verify configuration
+				</Button>
+				<Button
+					variant="outline"
+					disabled={verifyAct.busy || requestAct.busy}
+					onclick={() => (storedUsable ? (reissueOpen = true) : requestCert(false))}
+				>
+					{#if requestAct.busy}
+						<Loader class="animate-spin" />
+					{/if}
+					{storedUsable ? 'Reissue certificate' : 'Request certificate'}
+				</Button>
+				{#if verifyAct.busy}
+					<p class="text-sm text-muted-foreground">
+						{dnsChallenge
+							? 'Publishing a test record, this can take a few minutes'
+							: 'Checking the directory'}
+					</p>
+				{:else if requestAct.busy}
+					<p class="text-sm text-muted-foreground">Waiting for the CA, up to five minutes</p>
+				{:else if requestAct.error}
+					<p class="text-sm text-destructive">{requestAct.error}</p>
+				{:else if verifyAct.error}
+					<p class="text-sm text-destructive">{verifyAct.error}</p>
+				{:else if requestNote}
+					<p class="text-sm text-success">{requestNote}</p>
+				{:else if verifyResult}
+					<p class="text-sm {verifyResult.ok ? 'text-success' : 'text-destructive'}">
+						{verifyResult.ok ? 'No problems found' : 'Verification found problems'}
+					</p>
+				{/if}
+			{/snippet}
+		</FormSection>
+
+		<ConfirmDialog
+			bind:open={reissueOpen}
+			title="Reissue the certificate?"
+			confirmLabel="Order a replacement"
+			variant="default"
+			icon={RefreshCw}
+			onConfirm={() => requestCert(true)}
+		>
+			{#snippet description()}
+				A certificate valid until {certDate(storedCert)} is already stored
+			{/snippet}
+		</ConfirmDialog>
 
 		<FormSection
 			title="Mutual TLS"

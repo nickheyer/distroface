@@ -12,7 +12,7 @@ export const certSourceLabels: Record<CertSource, string> = {
 	[CertSource.NONE]: 'None (cleartext only)',
 	[CertSource.CONFIG]: 'Config file pair',
 	[CertSource.MANUAL]: 'Uploaded certificate',
-	[CertSource.ACME]: 'ACME (automatic)',
+	[CertSource.ACME]: 'ACME (external)',
 	[CertSource.ORG_CA]: 'Organization CA',
 	[CertSource.ORG_CERT]: 'Organization certificate',
 	[CertSource.APP_CA]: 'Instance CA (self signed)'

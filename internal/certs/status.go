@@ -93,11 +93,7 @@ func (e *Engine) checkCA(ctx context.Context, st *v1.GetCertStatusResponse, scop
 }
 
 func (e *Engine) checkACME(ctx context.Context, st *v1.GetCertStatusResponse, host, orgID string) {
-	if !e.ACMEEnabled(ctx) {
-		problem(st, v1.CertState_CERT_STATE_ERROR,
-			"automatic issuance is off, a system admin turns it on under Admin, Network security, ACME client")
-		return
-	}
+	auto := e.ACMEEnabled(ctx)
 	if !issuableHost(host) {
 		problem(st, v1.CertState_CERT_STATE_ERROR,
 			"hostname %q cannot receive a public certificate, use a dns name that is not localhost or an ip", host)
@@ -107,10 +103,6 @@ func (e *Engine) checkACME(ctx context.Context, st *v1.GetCertStatusResponse, ho
 	if m == nil {
 		problem(st, v1.CertState_CERT_STATE_ERROR,
 			"the acme directory url points at this instance, which cannot enroll with its own ca, use the instance ca or org ca source instead")
-		return
-	}
-	if m.err != nil {
-		problem(st, v1.CertState_CERT_STATE_ERROR, "the acme settings for this hostname cannot issue: %s", m.err.Error())
 		return
 	}
 	if err := e.policy.Allowed(ctx, host, orgID); err != nil {
@@ -128,31 +120,54 @@ func (e *Engine) checkACME(ctx context.Context, st *v1.GetCertStatusResponse, ho
 		return
 	}
 	info, err := e.CertificateInfo(ctx, host)
-	if err == nil && info.GetIssued() {
+	issued := err == nil && info.GetIssued()
+	current := issued && time.Now().Before(info.NotAfter.AsTime())
+	if issued {
 		st.AcmeCert = info
 	}
-	if !info.GetIssued() {
-		if f, ok := e.lastIssueFailure(host); ok {
-			problem(st, v1.CertState_CERT_STATE_ERROR, "issuance failed %s ago: %s",
-				time.Since(f.at).Round(time.Second), f.err)
-		} else {
-			problem(st, v1.CertState_CERT_STATE_PENDING,
-				"not issued yet, use Issue certificate or open https://%s once dns points here", host)
-		}
-		e.challengeHints(ctx, st, m, host)
+	// A stored certificate keeps serving without automation
+	if m.err != nil && (auto || !current) {
+		problem(st, v1.CertState_CERT_STATE_ERROR, "the acme settings for this hostname cannot issue: %s", m.err.Error())
 		return
 	}
-	if time.Now().After(info.NotAfter.AsTime()) {
-		if f, ok := e.lastIssueFailure(host); ok {
-			problem(st, v1.CertState_CERT_STATE_ERROR, "certificate expired and renewal failed %s ago: %s",
-				time.Since(f.at).Round(time.Second), f.err)
-			e.challengeHints(ctx, st, m, host)
-			return
-		}
+	failure, failed := e.lastIssueFailure(host)
+	switch {
+	case current:
+		st.State = v1.CertState_CERT_STATE_READY
+		return
+	case failed && issued:
+		problem(st, v1.CertState_CERT_STATE_ERROR, "certificate expired and renewal failed %s ago: %s",
+			time.Since(failure.at).Round(time.Second), failure.err)
+	case failed:
+		problem(st, v1.CertState_CERT_STATE_ERROR, "issuance failed %s ago: %s",
+			time.Since(failure.at).Round(time.Second), failure.err)
+	case issued && auto:
 		problem(st, v1.CertState_CERT_STATE_PENDING, "certificate expired, renewal happens on the next handshake")
 		return
+	case issued:
+		problem(st, v1.CertState_CERT_STATE_ERROR,
+			"certificate expired %s and automatic issuance is off, use Request certificate under ACME client",
+			info.NotAfter.AsTime().Format("2006-01-02"))
+	case auto:
+		problem(st, v1.CertState_CERT_STATE_PENDING,
+			"not issued yet, use Issue certificate or open https://%s once dns points here", host)
+	default:
+		problem(st, v1.CertState_CERT_STATE_PENDING,
+			"not issued yet and automatic issuance is off, use Request certificate under ACME client")
 	}
-	st.State = v1.CertState_CERT_STATE_READY
+	e.challengeHints(ctx, st, m, host)
+}
+
+// Acme certificate held for host, nil when none
+func (e *Engine) StoredACMECert(ctx context.Context, host string) *v1.CertificateInfo {
+	if host = bareHost(host); !issuableHost(host) {
+		return nil
+	}
+	info, err := e.CertificateInfo(ctx, host)
+	if err != nil || !info.GetIssued() {
+		return nil
+	}
+	return info
 }
 
 // Next steps matched to how this account proves control
