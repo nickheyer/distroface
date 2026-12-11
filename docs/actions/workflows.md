@@ -38,7 +38,7 @@ Mirror repositories trigger on fetch only when `git.actions.run_on_mirror` is on
 
 ### Schedules
 
-Cron entries use five fields in UTC with ranges, steps, lists, month and weekday names, and the aliases `@yearly`, `@annually`, `@monthly`, `@weekly`, `@daily`, `@midnight` and `@hourly`. The scheduler ticks every minute, reads the default branch of every non archived repository with Actions enabled, and starts one run per workflow whose entry matches. `github.event.schedule` holds the matching cron string.
+Cron entries use five fields in UTC with ranges, steps, lists, month and weekday names, and the aliases `@yearly`, `@annually`, `@monthly`, `@weekly`, `@daily`, `@midnight` and `@hourly`. The scheduler ticks every minute, reads the default branch of every non archived repository with Actions enabled, and starts one run per workflow whose entry matches. Instances sharing a database fire each workflow minute once between them, with or without redis. `github.event.schedule` holds the matching cron string.
 
 ### Dispatching a workflow
 

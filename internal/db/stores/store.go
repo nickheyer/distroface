@@ -248,6 +248,7 @@ var schemaModels = []any{
 	&db.ActionsArtifact{},
 	&db.ActionsRunImage{},
 	&db.ActionsCache{},
+	&db.ActionsScheduleFire{},
 	&db.AgentProvider{},
 	&db.Agent{},
 	&db.AgentIdentity{},

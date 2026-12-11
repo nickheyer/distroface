@@ -61,3 +61,69 @@ func TestLogStreamDropsAfterPermanentFailure(t *testing.T) {
 		t.Fatalf("dead = %v buffered = %q", l.dead, l.buf.String())
 	}
 }
+
+func TestLogStreamShipsProgressLive(t *testing.T) {
+	l := newLogStream(nil, "job1")
+	l.AddMask("s3cr3t-token-value")
+	_, _ = l.Write([]byte("downloading 10%"))
+	if got := string(l.take(true)); got != "downloading 10%" {
+		t.Fatalf("shipped %q", got)
+	}
+	_, _ = l.Write([]byte(" then s3c"))
+	if got := string(l.take(true)); got != " then " {
+		t.Fatalf("shipped %q", got)
+	}
+	if string(l.partial) != "s3c" {
+		t.Fatalf("held %q", l.partial)
+	}
+}
+
+func TestLogStreamCutAvoidsWholeMask(t *testing.T) {
+	l := newLogStream(nil, "job1")
+	l.AddMask("abcdef")
+	l.AddMask("efgh")
+	_, _ = l.Write([]byte("xabcdefg"))
+	shipped := string(l.take(true))
+	_, _ = l.Write([]byte("h\n"))
+	shipped += string(l.take(true))
+	if shipped != "x***gh\n" {
+		t.Fatalf("shipped %q", shipped)
+	}
+}
+
+func TestLogStreamMasksEncodedSplit(t *testing.T) {
+	const secret = "pa ss/word"
+	l := newLogStream(nil, "job1")
+	l.AddMask(secret)
+	enc := uriEscape(secret)
+	_, _ = l.Write([]byte("url " + enc[:5]))
+	shipped := string(l.take(true))
+	_, _ = l.Write([]byte(enc[5:] + "\n"))
+	shipped += string(l.take(true))
+	if strings.Contains(shipped, enc[:5]) || shipped != "url ***\n" {
+		t.Fatalf("shipped %q", shipped)
+	}
+}
+
+func TestLogStreamBoundsPartialLine(t *testing.T) {
+	l := newLogStream(nil, "job1")
+	l.AddMask("s3cr3t-token-value")
+	_, _ = l.Write([]byte(strings.Repeat("x", logFlushBytes) + "s3cr3t"))
+	if len(l.partial) != len("s3cr3t") || l.buf.Len() != logFlushBytes {
+		t.Fatalf("held %d buffered %d", len(l.partial), l.buf.Len())
+	}
+}
+
+func TestLogStreamCloseShipsHeldTail(t *testing.T) {
+	rpc := &fakeLogRPC{}
+	l := newLogStream(&Client{rpc: rpc}, "job1")
+	l.AddMask("s3cr3t-token-value")
+	l.Start(context.Background())
+	_, _ = l.Write([]byte("end s3c"))
+	if err := l.Close(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(rpc.got, "") != "end s3c" {
+		t.Fatalf("server got %q", rpc.got)
+	}
+}

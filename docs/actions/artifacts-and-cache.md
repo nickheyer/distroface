@@ -61,11 +61,13 @@ An artifact expires after `git.actions.artifact_retention_days`, 90 by default, 
 
 | Route | Purpose |
 | --- | --- |
-| `GET /cache?keys=<k1>,<k2>&version=<v>` | Look up an entry. Exact key matches across every key come first, then prefix matches. Entries saved on the run's own ref are preferred, then the default branch. 204 on a miss. |
-| `POST /caches` | Reserve `key` and `version`, refused when the pair already exists |
+| `GET /cache?keys=<k1>,<k2>&version=<v>` | Look up an entry among those the run may restore. Exact key matches across every key come first, then prefix matches. Entries saved on the run's own ref win, then the pull request base branch, then the default branch, newest first within a ref. 204 on a miss. |
+| `POST /caches` | Reserve `key` and `version` on the run's ref, refused when that ref already holds the pair |
 | `PATCH /caches/{id}` | Upload the archive in `Content-Range` chunks |
 | `POST /caches/{id}` | Commit with the final `size` |
 | `GET /artifacts/{id}?job=...&exp=...&sig=...` | Download on the signed link the lookup answered |
+
+A run sees only entries saved on its own ref, on the default branch, and for pull request runs on the base branch of the pull request. Entries of other branches and tags stay invisible, so a feature branch cannot seed the cache of the default branch or a release tag. Every ref saves its own entry for a key.
 
 Keys are at most 512 characters and hold no commas. An archive may be up to 10 GB and a repository keeps up to 10 GB of caches, the least recently used entries are evicted past that. Reservations that never commit expire after one hour, entries unused for 7 days are pruned, and fork pull request runs may restore but not save. Caches are never shared between repositories.
 

@@ -30,7 +30,7 @@ Registration exchanges the token for a long lived runner token starting with `df
 | `--connect-url` | Server URL jobs use instead of the one the server derives, see `connect_url` below. |
 | `--insecure-skip-tls` | Skip certificate checks against the server, for every runner call, for clones, and for git in job steps. Node in job steps then skips them for every host. |
 
-`dfcli runner start --runner-config <path>` polls until interrupted. The first `SIGINT` or `SIGTERM` stops polling and lets running jobs finish, a second one cancels them. `dfcli runner status` prints the config and checks the docker daemon, `--check` also sends a heartbeat, which marks the runner online.
+`dfcli runner start --runner-config <path>` polls until interrupted. The first `SIGINT` or `SIGTERM` stops polling and lets running jobs finish, a second one cancels them. A poll already in flight completes and its job runs, no new poll starts. `dfcli runner status` prints the config and checks the docker daemon, `--check` also sends a heartbeat, which marks the runner online.
 
 ## runner.json
 
@@ -60,11 +60,11 @@ Labels mapped to `host` run the job on the runner machine itself, without a cont
 
 ## Job execution
 
-A job gets its own directory `job-<runner>-<id>` under the work dir with the checkout, a docker config, and session files. Remote actions are cloned once into `_actions` under the work dir and shared by every job. The runner clones them with git, so git 2.34.1 or newer must be on its `PATH`. The server image and the runner image include it, and `dfcli runner status` reports whether it is found. Before act starts, the runner pulls the job image and every service image, using the workflow's `credentials` first, the job token as user `x-access-token` for images on the instance registry, and the runner process's docker login for everything else. The `DOCKER_USERNAME` and `DOCKER_PASSWORD` secrets apply to the job image when set.
+A job gets its own directory `job-<runner>-<id>-<claim>` under the work dir with the checkout, a docker config, and session files. The directory and the container names are unique per claim, so two attempts of one job never share them. Remote actions are cloned once into `_actions` under the work dir and shared by every job. The runner clones them with git, so git 2.34.1 or newer must be on its `PATH`. The server image and the runner image include it, and `dfcli runner status` reports whether it is found. Before act starts, the runner pulls the job image and every service image, using the workflow's `credentials` first, the job token as user `x-access-token` for images on the instance registry, and the runner process's docker login for everything else. The `DOCKER_USERNAME` and `DOCKER_PASSWORD` secrets apply to the job image when set.
 
 Every step sees `ACTIONS_CACHE_URL`, `ACTIONS_RUNTIME_URL`, `ACTIONS_RESULTS_URL`, `ACTIONS_RUNTIME_TOKEN`, `DISTROFACE_ACTIONS=true`, `DISTROFACE_ACTIONS_RUNNER_VERSION`, `DISTROFACE_REGISTRY` with the instance host, and `DOCKER_CONFIG` pointing at a config that already logs `docker` into the instance registry with the job token. `GITHUB_SERVER_URL` is the instance and `GITHUB_API_URL` is `<instance>/api/v1`.
 
-The runner reports step states and outputs every 3 seconds and learns about cancellation from the same call, streams log chunks, and reports the conclusion when act finishes. Jobs run at most `timeout-minutes`, 360 when unset. Secrets and tokens are masked in the log. After a job its directory and containers are removed, and at start the runner removes anything a crashed run left behind.
+The runner reports step states and outputs every 3 seconds and learns about cancellation from the same call, streams log chunks, and reports the conclusion when act finishes. Jobs run at most `timeout-minutes`, 360 when unset. Secrets and tokens are masked in the log, a partial line is shipped live but its tail is held back while it could still grow into a masked value. Every report carries the claim id of the task, and when the server refuses it because the job was handed to another claim, deleted, or the runner was removed, the runner cancels the job. After a job its directory and containers are removed, and at start the runner removes anything a crashed run left behind.
 
 ## Running the runner in docker
 

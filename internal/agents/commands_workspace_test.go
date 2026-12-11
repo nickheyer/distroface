@@ -69,7 +69,7 @@ func (h *harness) fakeRunner(ctx context.Context, runner *db.ActionsRunner, outp
 			rl.jobs = append(rl.jobs, task.JobId)
 			rl.tasks = append(rl.tasks, task)
 			for task.GetInteractive() && ctx.Err() == nil {
-				ex, done, cancelled, err := am.FetchExec(ctx, runner, task.JobId, 500*time.Millisecond)
+				ex, done, cancelled, err := am.FetchExec(ctx, runner, task.JobId, task.ClaimId, 500*time.Millisecond)
 				if err != nil || done || cancelled {
 					break
 				}
@@ -77,9 +77,9 @@ func (h *harness) fakeRunner(ctx context.Context, runner *db.ActionsRunner, outp
 					continue
 				}
 				rl.execs = append(rl.execs, ex)
-				_ = am.CompleteExec(ctx, runner, task.JobId, ex.Id, actions.ExecResult{Conclusion: actions.ConclusionSuccess, Output: outputFor(ex)})
+				_ = am.CompleteExec(ctx, runner, task.JobId, task.ClaimId, ex.Id, actions.ExecResult{Conclusion: actions.ConclusionSuccess, Output: outputFor(ex)})
 			}
-			_ = am.CompleteTask(ctx, runner, task.JobId, actions.ConclusionSuccess, nil, "", "")
+			_ = am.CompleteTask(ctx, runner, task.JobId, task.ClaimId, actions.ConclusionSuccess, nil, "", "")
 			rl.finished <- struct{}{}
 		}
 	}()

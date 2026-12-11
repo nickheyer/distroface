@@ -301,14 +301,14 @@ func (m *Manager) EnqueueExec(ctx context.Context, jobID, script string, timeout
 const execRescan = 10 * time.Second
 
 // Long polls for the next command or the job's end
-func (m *Manager) FetchExec(ctx context.Context, runner *db.ActionsRunner, jobID string, wait time.Duration) (exec *v1.ExecRequest, done, cancelled bool, err error) {
+func (m *Manager) FetchExec(ctx context.Context, runner *db.ActionsRunner, jobID, claimID string, wait time.Duration) (exec *v1.ExecRequest, done, cancelled bool, err error) {
 	if wait <= 0 || wait > maxTaskWait {
 		wait = maxTaskWait
 	}
 	deadline := time.Now().Add(wait)
 	for {
 		wake := m.execWaiter(execJobKey(jobID))
-		job, err := m.runnerOwnedJob(ctx, runner, jobID)
+		job, err := m.runnerOwnedJob(ctx, runner, jobID, claimID)
 		if err != nil {
 			return nil, false, false, err
 		}
@@ -370,8 +370,8 @@ type ExecResult struct {
 }
 
 // Stores a command's outcome and wakes its waiter
-func (m *Manager) CompleteExec(ctx context.Context, runner *db.ActionsRunner, jobID, execID string, res ExecResult) error {
-	if _, err := m.runnerOwnedJob(ctx, runner, jobID); err != nil {
+func (m *Manager) CompleteExec(ctx context.Context, runner *db.ActionsRunner, jobID, claimID, execID string, res ExecResult) error {
+	if _, err := m.runnerOwnedJob(ctx, runner, jobID, claimID); err != nil {
 		return err
 	}
 	e, err := m.store.GetActionsJobExec(ctx, execID)

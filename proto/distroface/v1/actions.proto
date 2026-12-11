@@ -674,6 +674,8 @@ message Task {
   bool interactive = 16;
   // Where uses references without a host resolve
   string default_actions_url = 17;
+  // Unique per claim, echoed on every report for the job
+  string claim_id = 18;
 }
 
 // FetchTaskResponse contains a task or nothing.
@@ -689,6 +691,8 @@ message UpdateTaskRequest {
   string outputs = 3;
   // Annotations as json array
   string annotations = 4;
+  // Claim the report belongs to, empty from older runners
+  string claim_id = 5;
 }
 
 // UpdateTaskResponse tells the runner whether to cancel.
@@ -701,6 +705,8 @@ message AppendTaskLogRequest {
   string job_id = 1;
   int32 index = 2;
   bytes data = 3;
+  // Claim the report belongs to, empty from older runners
+  string claim_id = 4;
 }
 
 // AppendTaskLogResponse acknowledges the chunk.
@@ -715,6 +721,8 @@ message CompleteTaskRequest {
   repeated JobStep steps = 3;
   string outputs = 4;
   string annotations = 5;
+  // Claim the report belongs to, empty from older runners
+  string claim_id = 6;
 }
 
 // CompleteTaskResponse is empty on success.
@@ -732,6 +740,8 @@ message ExecRequest {
 message FetchExecRequest {
   string job_id = 1;
   int32 wait_seconds = 2;
+  // Claim the report belongs to, empty from older runners
+  string claim_id = 3;
 }
 
 // FetchExecResponse carries a command, or tells the runner to finish the job.
@@ -753,6 +763,8 @@ message CompleteExecRequest {
   string output = 5;
   // Why the command did not run, empty when it ran
   string error = 6;
+  // Claim the report belongs to, empty from older runners
+  string claim_id = 7;
 }
 
 // CompleteExecResponse is empty on success.

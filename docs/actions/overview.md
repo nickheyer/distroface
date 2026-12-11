@@ -56,11 +56,13 @@ Anonymous callers never mutate. Archived repositories refuse every mutation. Rea
 
 Repo > Actions lists the workflow files of the default branch with their run counts and the runs of the repository, filterable by workflow, status, conclusion, event, ref and actor. A run page shows its jobs, steps, live log, artifacts and the images it pushed.
 
-- Cancel finishes queued jobs as `cancelled` at once and asks the runner to stop running ones. The runner notices on its next progress report, within a few seconds.
-- Rerun queues a completed run again under the same number with a higher attempt. With `failed_only` the failed, cancelled and timed out jobs and everything depending on them return to the queue, other jobs keep their result. Without it the run is planned again from its stored workflow source and the old logs are dropped. Agent session runs cannot be rerun.
+- Cancel finishes queued jobs as `cancelled` at once and asks the runner to stop running ones. The request is stored on the job, so the runner notices on its next progress report to any server instance, within a few seconds. Fail-fast and concurrency group cancels work the same way.
+- Rerun queues a completed run again under the same number with a higher attempt. With `failed_only` the failed, cancelled and timed out jobs and everything depending on them return to the queue, other jobs keep their result. Each claim of a job gets a fresh claim id, so reports from a runner still finishing an earlier attempt are refused. Without it the run is planned again from its stored workflow source and the old logs are dropped. Agent session runs cannot be rerun.
 - Approve releases a run that waits because its pull request came from a fork whose author lacks write access on the Actions unit. Such runs start in `waiting`, get no secrets and a read only token.
 
 A reaper runs every minute. Running jobs whose runner has not reported for 10 minutes fail, jobs past their `timeout-minutes` (360 when unset) time out, and queued jobs no runner claimed within 24 hours fail.
+
+A job log holds at most 64 MB. Output past that is refused and the log ends with one `##[warning]` line saying it was truncated at the size limit.
 
 ## RPCs
 
@@ -90,7 +92,7 @@ curl -X POST https://df.example.com/distroface.v1.ActionsService/ListWorkflowRun
 
 ## GITHUB_TOKEN
 
-Every job receives an API token in the secrets `GITHUB_TOKEN` and `DISTROFACE_TOKEN` and in `github.token`. It is a scoped token owned by the user who triggered the run, or by the repository owner for scheduled runs, limited to the git repository `namespace/name`, valid for one day and revoked when the job completes. Registry tokens minted from it stop working the moment the job finishes.
+Every job receives an API token in the secrets `GITHUB_TOKEN` and `DISTROFACE_TOKEN` and in `github.token`. It is a scoped token owned by the user who triggered the run, or by the repository owner for scheduled runs, limited to the git repository `namespace/name`, valid for the job's timeout plus an hour but at least one day, and revoked when the job completes. Registry tokens minted from it stop working the moment the job finishes.
 
 The token is read only unless the workflow or job `permissions` block grants `contents: write` or `packages: write`, or reads `write-all`. A job level block replaces the workflow level block. Fork runs always get a read only token.
 

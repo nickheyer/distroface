@@ -47,21 +47,24 @@ func (s *Store) GetActionsCacheInRepo(ctx context.Context, repoID string, id int
 	return &c, nil
 }
 
-// Complete or live reserved entry already holding the key and version
-func (s *Store) ActionsCacheExists(ctx context.Context, repoID, key, version string, reservedSince time.Time) (bool, error) {
+// Complete or live reserved entry holding key, version and ref
+func (s *Store) ActionsCacheExists(ctx context.Context, repoID, key, version, ref string, reservedSince time.Time) (bool, error) {
 	var n int64
 	err := s.db.WithContext(ctx).Model(&db.ActionsCache{}).
-		Where("repo_id = ? AND cache_key = ? AND version = ?", repoID, key, version).
+		Where("repo_id = ? AND cache_key = ? AND version = ? AND ref = ?", repoID, key, version, ref).
 		Where("state = ? OR created_at > ?", ActionsCacheComplete, reservedSince).
 		Count(&n).Error
 	return n > 0, err
 }
 
-// Complete entries whose key starts with the prefix, newest first
-func (s *Store) ListActionsCachesByPrefix(ctx context.Context, repoID, prefix, version string, limit int) ([]*db.ActionsCache, error) {
+// Complete entries on the refs matching the prefix, newest first
+func (s *Store) ListActionsCachesByPrefix(ctx context.Context, repoID, prefix, version string, refs []string, limit int) ([]*db.ActionsCache, error) {
 	var out []*db.ActionsCache
+	if len(refs) == 0 {
+		return out, nil
+	}
 	q := s.db.WithContext(ctx).
-		Where("repo_id = ? AND version = ? AND state = ?", repoID, version, ActionsCacheComplete).
+		Where("repo_id = ? AND version = ? AND state = ? AND ref IN ?", repoID, version, ActionsCacheComplete, refs).
 		Where("cache_key "+pages.LikeOp(s.db)+" ? ESCAPE '\\'", likePrefix(prefix)).
 		Order("created_at DESC")
 	if limit > 0 {

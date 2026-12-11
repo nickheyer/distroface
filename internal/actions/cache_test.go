@@ -1,6 +1,7 @@
 package actions
 
 import (
+	"slices"
 	"testing"
 	"time"
 
@@ -69,13 +70,16 @@ func TestParseContentRange(t *testing.T) {
 }
 
 func TestPickCache(t *testing.T) {
-	mainRef, featRef, otherRef := "refs/heads/main", "refs/heads/feat", "refs/heads/other"
+	mainRef, featRef, otherRef, baseRef := "refs/heads/main", "refs/heads/feat", "refs/heads/other", "refs/heads/release"
+	prRef := "refs/pull/7/head"
 	// Newest first, the way the store lists them
 	entries := []*db.ActionsCache{
 		{ID: 1, Key: "npm-linux-zzz", Ref: otherRef},
 		{ID: 2, Key: "npm-linux-abc", Ref: mainRef},
 		{ID: 3, Key: "npm-linux-abc", Ref: featRef},
 		{ID: 4, Key: "npm-linux-old", Ref: featRef},
+		{ID: 5, Key: "npm-linux-abc", Ref: baseRef},
+		{ID: 6, Key: "go-mod-abc", Ref: otherRef},
 	}
 	prefer := []string{featRef, mainRef}
 	if got := pickCache(entries, "npm-linux-abc", true, prefer); got == nil || got.ID != 3 {
@@ -87,14 +91,46 @@ func TestPickCache(t *testing.T) {
 	if got := pickCache(entries, "npm-linux-", false, prefer); got == nil || got.ID != 3 {
 		t.Errorf("prefix match should prefer the run ref and newest, got %+v", got)
 	}
-	if got := pickCache(entries, "npm-linux-", false, []string{"refs/heads/none", "refs/heads/nope"}); got == nil || got.ID != 1 {
-		t.Errorf("prefix match without preference should take the newest, got %+v", got)
+	if got := pickCache(entries, "npm-linux-", false, []string{"refs/heads/none", "refs/heads/nope"}); got != nil {
+		t.Errorf("prefix match restored an entry of a foreign ref %+v", got)
+	}
+	if got := pickCache(entries, "npm-linux-zzz", true, prefer); got != nil {
+		t.Errorf("exact match restored an entry of a foreign ref %+v", got)
+	}
+	if got := pickCache(entries, "go-mod-", false, []string{prRef, baseRef, mainRef}); got != nil {
+		t.Errorf("pull request run restored an entry of a foreign ref %+v", got)
+	}
+	if got := pickCache(entries, "npm-linux-abc", true, []string{prRef, baseRef, mainRef}); got == nil || got.ID != 5 {
+		t.Errorf("pull request run should prefer its base branch over the default, got %+v", got)
+	}
+	if got := pickCache(entries, "npm-linux-", false, []string{prRef, baseRef, mainRef}); got == nil || got.ID != 5 {
+		t.Errorf("pull request prefix match should prefer its base branch, got %+v", got)
 	}
 	if got := pickCache(entries, "pip-", false, prefer); got != nil {
 		t.Errorf("unrelated prefix matched %+v", got)
 	}
 	if got := pickCache(entries, "npm-linux", true, prefer); got != nil {
 		t.Errorf("exact lookup matched a prefix %+v", got)
+	}
+}
+
+func TestCachePreferredRefs(t *testing.T) {
+	repo := &db.GitRepository{DefaultBranch: "main"}
+	cases := []struct {
+		run  *db.ActionsRun
+		want []string
+	}{
+		{&db.ActionsRun{Event: "push", Ref: "refs/heads/feat", Payload: "{}"}, []string{"refs/heads/feat", "refs/heads/main"}},
+		{&db.ActionsRun{Event: "push", Ref: "refs/heads/main", Payload: "{}"}, []string{"refs/heads/main"}},
+		{&db.ActionsRun{Event: "push", Ref: "refs/tags/v1", Payload: `{"pull_request":{"base":{"ref":"release"}}}`}, []string{"refs/tags/v1", "refs/heads/main"}},
+		{&db.ActionsRun{Event: "pull_request", Ref: "refs/pull/7/head", Payload: `{"pull_request":{"base":{"ref":"release"}}}`}, []string{"refs/pull/7/head", "refs/heads/release", "refs/heads/main"}},
+		{&db.ActionsRun{Event: "pull_request", Ref: "refs/pull/8/head", Payload: `{"pull_request":{"base":{"ref":"main"}}}`}, []string{"refs/pull/8/head", "refs/heads/main"}},
+	}
+	for _, c := range cases {
+		got := (&cacheScope{run: c.run, repo: repo}).preferredRefs()
+		if !slices.Equal(got, c.want) {
+			t.Errorf("%s %s refs = %v, want %v", c.run.Event, c.run.Ref, got, c.want)
+		}
 	}
 }
 

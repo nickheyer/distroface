@@ -122,7 +122,7 @@ func (s *session) serve(ctx context.Context) {
 			case <-fctx.Done():
 			}
 		}()
-		resp, err := s.j.r.client.FetchExec(fctx, s.j.task.JobId, pollWait)
+		resp, err := s.j.r.client.FetchExec(fctx, s.j.task.JobId, s.j.task.ClaimId, pollWait)
 		cancel()
 		switch {
 		case err != nil && s.j.r.draining():
@@ -269,7 +269,7 @@ func (s *session) runExec(ctx context.Context, ex *v1.ExecRequest) {
 	cancel()
 
 	res := &v1.CompleteExecRequest{
-		JobId: s.j.task.JobId, ExecId: ex.GetId(), ExitCode: int32(code), Output: s.j.log.Masked(kept.String()),
+		JobId: s.j.task.JobId, ClaimId: s.j.task.ClaimId, ExecId: ex.GetId(), ExitCode: int32(code), Output: s.j.log.Masked(kept.String()),
 		Conclusion: v1.ActionsConclusion_ACTIONS_CONCLUSION_SUCCESS,
 	}
 	switch {

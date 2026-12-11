@@ -1102,6 +1102,9 @@ type ActionsJob struct {
 	LogDigest            string `gorm:"not null;default:'';index"` // Compacted log blob after completion
 	Interactive          bool   `gorm:"not null;default:false"`    // Serves commands over FetchExec after its steps
 	CloseRequested       bool   `gorm:"not null;default:false"`    // Owner asked the job to finish after the current command
+	ClaimID              string `gorm:"not null;default:''"`       // Fresh per claim, fences calls from older attempts
+	CancelRequested      bool   `gorm:"not null;default:false"`    // Runner must stop this running attempt
+	LogTruncated         bool   `gorm:"not null;default:false"`    // Cap marker written, further chunks refused
 	StartedAt            *time.Time
 	FinishedAt           *time.Time
 	CreatedAt            time.Time   `gorm:"autoCreateTime"`
@@ -1172,6 +1175,14 @@ type ActionsCache struct {
 	CreatedAt  time.Time      `gorm:"autoCreateTime"`
 	LastUsedAt time.Time      `gorm:"not null;index:idx_cache_state_used,priority:2"`
 	Repo       *GitRepository `gorm:"foreignKey:RepoID;constraint:OnDelete:CASCADE"`
+}
+
+// First insert of a workflow cron minute wins across instances
+type ActionsScheduleFire struct {
+	RepoID string         `gorm:"primaryKey"`
+	Path   string         `gorm:"primaryKey"`
+	Minute int64          `gorm:"primaryKey;autoIncrement:false;index"` // Unix seconds of the fired minute
+	Repo   *GitRepository `gorm:"foreignKey:RepoID;constraint:OnDelete:CASCADE"`
 }
 
 // ── Agents ───────────────────────────────────────────────────────────────

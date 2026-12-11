@@ -377,10 +377,19 @@ func (s *Store) UpdateActionsJobColumns(ctx context.Context, id string, cols map
 	return s.db.WithContext(ctx).Model(&db.ActionsJob{}).Where("id = ?", id).Updates(cols).Error
 }
 
-// Writes only while the runner still owns the running job
-func (s *Store) UpdateActionsJobOwned(ctx context.Context, id, runnerID string, cols map[string]any) (bool, error) {
-	res := s.db.WithContext(ctx).Model(&db.ActionsJob{}).Where("id = ? AND runner_id = ? AND status = ?", id, runnerID, "running").Updates(cols)
+// Writes only while runner and claim still own the job
+func (s *Store) UpdateActionsJobOwned(ctx context.Context, id, runnerID, claimID string, cols map[string]any) (bool, error) {
+	q := s.db.WithContext(ctx).Model(&db.ActionsJob{}).Where("id = ? AND runner_id = ? AND status = ?", id, runnerID, "running")
+	if claimID != "" {
+		q = q.Where("claim_id = ?", claimID)
+	}
+	res := q.Updates(cols)
 	return res.RowsAffected > 0, res.Error
+}
+
+// Flags a running job for cancellation every instance can see
+func (s *Store) RequestActionsJobCancel(ctx context.Context, id string) error {
+	return s.db.WithContext(ctx).Model(&db.ActionsJob{}).Where("id = ? AND status = ?", id, "running").Update("cancel_requested", true).Error
 }
 
 // Claims a row by guard columns and inserts children atomically
@@ -456,7 +465,8 @@ func (s *Store) ClaimActionsJob(ctx context.Context, runnerID string, candidates
 				q = q.Where("NOT EXISTS (SELECT 1 FROM actions_jobs g JOIN actions_runs gr ON gr.id = g.run_id WHERE gr.repo_id = ? AND g.concurrency = ? AND g.id <> ? AND g.status = ?)",
 					c.RepoID, c.JobGroup, job.ID, "running")
 			}
-			res := q.Updates(map[string]any{"status": "running", "runner_id": runnerID, "started_at": now})
+			claim := uuid.New().String()
+			res := q.Updates(map[string]any{"status": "running", "runner_id": runnerID, "claim_id": claim, "cancel_requested": false, "log_truncated": false, "started_at": now})
 			if res.Error != nil {
 				return res.Error
 			}
@@ -465,6 +475,8 @@ func (s *Store) ClaimActionsJob(ctx context.Context, runnerID string, candidates
 			}
 			job.Status = "running"
 			job.RunnerID = runnerID
+			job.ClaimID = claim
+			job.CancelRequested, job.LogTruncated = false, false
 			job.StartedAt = &now
 			claimed = &job
 			return nil
@@ -575,12 +587,18 @@ var ErrJobLogConflict = errors.New("job log index taken")
 // Append refused because the runner no longer owns a running job
 var ErrJobLogNotOwned = errors.New("job log not owned")
 
+// Append refused because the call came from an older claim
+var ErrJobClaimStale = errors.New("job claim superseded")
+
 // Appends a chunk, counting its bytes against the cap in the same transaction
-func (s *Store) AppendActionsJobLog(ctx context.Context, jobID, runnerID string, index int, data []byte, maxBytes int64) error {
+func (s *Store) AppendActionsJobLog(ctx context.Context, jobID, runnerID, claimID string, index int, data []byte, maxBytes int64) error {
 	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		res := tx.Model(&db.ActionsJob{}).
-			Where("id = ? AND runner_id = ? AND status = ? AND log_chunks <= ? AND log_bytes + ? <= ?", jobID, runnerID, "running", index, len(data), maxBytes).
-			Updates(map[string]any{"log_chunks": index + 1, "log_bytes": gorm.Expr("log_bytes + ?", len(data))})
+		q := tx.Model(&db.ActionsJob{}).
+			Where("id = ? AND runner_id = ? AND status = ? AND log_truncated = ? AND log_chunks <= ? AND log_bytes + ? <= ?", jobID, runnerID, "running", false, index, len(data), maxBytes)
+		if claimID != "" {
+			q = q.Where("claim_id = ?", claimID)
+		}
+		res := q.Updates(map[string]any{"log_chunks": index + 1, "log_bytes": gorm.Expr("log_bytes + ?", len(data))})
 		if res.Error != nil {
 			return res.Error
 		}
@@ -592,13 +610,39 @@ func (s *Store) AppendActionsJobLog(ctx context.Context, jobID, runnerID string,
 			if job.RunnerID != runnerID || job.Status != "running" {
 				return ErrJobLogNotOwned
 			}
-			if job.LogBytes+int64(len(data)) > maxBytes {
+			if claimID != "" && job.ClaimID != claimID {
+				return ErrJobClaimStale
+			}
+			if job.LogTruncated || job.LogBytes+int64(len(data)) > maxBytes {
 				return ErrJobLogCapped
 			}
 			return ErrJobLogConflict
 		}
 		return tx.Create(&db.ActionsJobLog{JobID: jobID, Index: index, Data: data}).Error
 	})
+}
+
+// Ends a capped log with exactly one marker chunk
+func (s *Store) TruncateActionsJobLog(ctx context.Context, jobID, runnerID, claimID string, marker []byte) (bool, error) {
+	marked := false
+	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var job db.ActionsJob
+		if err := tx.First(&job, "id = ?", jobID).Error; err != nil {
+			return err
+		}
+		q := tx.Model(&db.ActionsJob{}).
+			Where("id = ? AND runner_id = ? AND status = ? AND log_truncated = ? AND log_chunks = ?", jobID, runnerID, "running", false, job.LogChunks)
+		if claimID != "" {
+			q = q.Where("claim_id = ?", claimID)
+		}
+		res := q.Updates(map[string]any{"log_truncated": true, "log_chunks": job.LogChunks + 1, "log_bytes": gorm.Expr("log_bytes + ?", len(marker))})
+		if res.Error != nil || res.RowsAffected == 0 {
+			return res.Error
+		}
+		marked = true
+		return tx.Create(&db.ActionsJobLog{JobID: jobID, Index: job.LogChunks, Data: marker}).Error
+	})
+	return marked, err
 }
 
 // Appends a chunk on behalf of the server, no runner owns the job

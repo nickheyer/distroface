@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -37,8 +38,9 @@ type Runner struct {
 	http    *http.Client
 	out     *log.Logger
 
-	mu      sync.Mutex
-	running map[string]*job
+	mu sync.Mutex
+	// Keyed by attempt, reruns share a job id
+	running map[*job]struct{}
 
 	// Embedded runners leave process signals to their host
 	noSignals bool
@@ -76,7 +78,7 @@ func New(cfg *Config, version string, httpClient *http.Client) (*Runner, error) 
 		cfg: cfg, version: version, http: httpClient,
 		client:  NewClient(cfg.Server, cfg.Token, httpClient),
 		out:     log.New(os.Stderr, "", log.LstdFlags),
-		running: map[string]*job{},
+		running: map[*job]struct{}{},
 		drain:   make(chan struct{}),
 	}, nil
 }
@@ -134,6 +136,12 @@ func (r *Runner) Run(ctx context.Context) error {
 			return nil
 		case slots <- struct{}{}:
 		}
+		// Select picks randomly when both are ready, recheck the stop
+		if pollCtx.Err() != nil {
+			<-slots
+			wg.Wait()
+			return nil
+		}
 		// Hard cancel only, so a claimed task is never dropped
 		fctx, cancelFetch := context.WithTimeout(jobCtx, pollWait+pollGrace)
 		task, err := r.client.FetchTask(fctx, pollWait)
@@ -166,24 +174,33 @@ func (r *Runner) Run(ctx context.Context) error {
 
 func (r *Runner) runTask(ctx context.Context, task *v1.Task) {
 	j := newJob(r, task)
-	r.mu.Lock()
-	r.running[task.JobId] = j
-	r.mu.Unlock()
+	untrack := r.track(j)
 	r.out.Printf("job %s: starting %s / %s", shortID(task.JobId), task.RepoFullName, task.JobName)
 	started := time.Now()
 	j.run(ctx)
-	r.mu.Lock()
-	delete(r.running, task.JobId)
-	r.mu.Unlock()
+	untrack()
 	r.out.Printf("job %s: done in %s", shortID(task.JobId), time.Since(started).Round(time.Second))
+}
+
+func (r *Runner) track(j *job) (untrack func()) {
+	r.mu.Lock()
+	r.running[j] = struct{}{}
+	r.mu.Unlock()
+	return func() {
+		r.mu.Lock()
+		delete(r.running, j)
+		r.mu.Unlock()
+	}
 }
 
 func (r *Runner) runningIDs() []string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	ids := make([]string, 0, len(r.running))
-	for id := range r.running {
-		ids = append(ids, id)
+	for j := range r.running {
+		if !slices.Contains(ids, j.task.JobId) {
+			ids = append(ids, j.task.JobId)
+		}
 	}
 	return ids
 }

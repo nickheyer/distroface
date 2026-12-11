@@ -106,7 +106,7 @@ func (s *RunnerService) UpdateTask(ctx context.Context, req *v1.UpdateTaskReques
 	if err != nil {
 		return nil, err
 	}
-	cancelled, err := s.actions.UpdateTask(ctx, runner, req.JobId, req.Steps, req.Outputs, req.Annotations)
+	cancelled, err := s.actions.UpdateTask(ctx, runner, req.JobId, req.ClaimId, req.Steps, req.Outputs, req.Annotations)
 	if err != nil {
 		return nil, mapActionsErr(err)
 	}
@@ -118,7 +118,7 @@ func (s *RunnerService) AppendTaskLog(ctx context.Context, req *v1.AppendTaskLog
 	if err != nil {
 		return nil, err
 	}
-	next, err := s.actions.AppendTaskLog(ctx, runner, req.JobId, int(req.Index), req.Data)
+	next, err := s.actions.AppendTaskLog(ctx, runner, req.JobId, req.ClaimId, int(req.Index), req.Data)
 	if err != nil {
 		if errors.Is(err, actions.ErrConflict) {
 			return nil, connect.NewError(connect.CodeFailedPrecondition, err.Error())
@@ -137,7 +137,7 @@ func (s *RunnerService) CompleteTask(ctx context.Context, req *v1.CompleteTaskRe
 	if conclusion == "" {
 		return nil, connect.Errorf(connect.CodeInvalidArgument, "conclusion is required")
 	}
-	if err := s.actions.CompleteTask(ctx, runner, req.JobId, conclusion, req.Steps, req.Outputs, req.Annotations); err != nil {
+	if err := s.actions.CompleteTask(ctx, runner, req.JobId, req.ClaimId, conclusion, req.Steps, req.Outputs, req.Annotations); err != nil {
 		return nil, mapActionsErr(err)
 	}
 	return &v1.CompleteTaskResponse{}, nil
@@ -149,7 +149,7 @@ func (s *RunnerService) FetchExec(ctx context.Context, req *v1.FetchExecRequest)
 		return nil, err
 	}
 	_ = s.store.TouchActionsRunner(ctx, runner.ID, runner.Version, runner.Busy)
-	exec, done, cancelled, err := s.actions.FetchExec(ctx, runner, req.JobId, time.Duration(req.WaitSeconds)*time.Second)
+	exec, done, cancelled, err := s.actions.FetchExec(ctx, runner, req.JobId, req.ClaimId, time.Duration(req.WaitSeconds)*time.Second)
 	if err != nil {
 		if ctx.Err() != nil {
 			return &v1.FetchExecResponse{}, nil
@@ -168,7 +168,7 @@ func (s *RunnerService) CompleteExec(ctx context.Context, req *v1.CompleteExecRe
 		Conclusion: actions.ConclusionFromProto(req.Conclusion), ExitCode: int(req.ExitCode),
 		Output: req.Output, Error: req.Error,
 	}
-	if err := s.actions.CompleteExec(ctx, runner, req.JobId, req.ExecId, res); err != nil {
+	if err := s.actions.CompleteExec(ctx, runner, req.JobId, req.ClaimId, req.ExecId, res); err != nil {
 		return nil, mapActionsErr(err)
 	}
 	return &v1.CompleteExecResponse{}, nil

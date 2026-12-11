@@ -3,7 +3,9 @@ package runner
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -38,6 +40,7 @@ const containerJobDir = "/__df"
 const (
 	serverCancelMsg   = "The job was cancelled"
 	operatorCancelMsg = "The job was cancelled by the runner operator"
+	claimLostMsg      = "The server no longer assigns this job to this runner, stopping it"
 )
 
 // One task from claim to completion
@@ -58,14 +61,25 @@ type job struct {
 
 func newJob(r *Runner, task *v1.Task) *job {
 	j := &job{r: r, task: task}
-	j.dir = filepath.Join(r.cfg.JobRoot(), r.jobDirPrefix()+shortID(task.JobId))
+	j.dir = filepath.Join(r.cfg.JobRoot(), r.jobDirPrefix()+j.attempt())
 	return j
+}
+
+// Names this claim apart from other attempts of the job
+func (j *job) attempt() string {
+	id := safeName(shortID(j.task.JobId))
+	if j.task.ClaimId == "" {
+		return id
+	}
+	sum := sha256.Sum256([]byte(j.task.ClaimId))
+	return id + "-" + hex.EncodeToString(sum[:4])
 }
 
 // Drives the whole job and always reports a conclusion
 func (j *job) run(parent context.Context) {
 	bg := context.Background()
 	j.log = newLogStream(j.r.client, j.task.JobId)
+	j.log.claimID = j.task.ClaimId
 	j.log.Start(bg)
 	for _, v := range j.task.Secrets {
 		j.log.AddMask(v)
@@ -120,7 +134,7 @@ func (j *job) timeoutMinutes() int {
 
 // Prefix act gives this job's container, network, and volumes
 func (j *job) containerPrefix() string {
-	return containerNamePrefix(j.r.containerPrefix(), shortID(j.task.JobId))
+	return containerNamePrefix(j.r.containerPrefix(), j.attempt())
 }
 
 // Runs the plan through act and answers the conclusion
@@ -500,7 +514,7 @@ func (j *job) complete(ctx context.Context, conclusion v1.ActionsConclusion) {
 	steps, outputs, ann := j.rep.snapshot()
 	for attempt := range 5 {
 		cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-		err := j.r.client.CompleteTask(cctx, j.task.JobId, conclusion, steps, outputs, ann)
+		err := j.r.client.CompleteTask(cctx, j.task.JobId, j.task.ClaimId, conclusion, steps, outputs, ann)
 		cancel()
 		if err == nil {
 			return

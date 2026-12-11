@@ -47,13 +47,14 @@ var (
 )
 
 const (
-	runnerOnlineWindow       = 2 * time.Minute
-	runnerStaleWindow        = 10 * time.Minute
-	droppedJobGrace          = 2 * time.Minute
-	jobTokenDays       int32 = 1
-	maxTaskWait              = 30 * time.Second
-	defaultJobTimeout        = 360
-	workflowFileCap          = 1 << 20
+	runnerOnlineWindow = 2 * time.Minute
+	runnerStaleWindow  = 10 * time.Minute
+	droppedJobGrace    = 2 * time.Minute
+	// Job tokens outlive the job timeout by this much
+	jobTokenMarginMinutes = 60
+	maxTaskWait           = 30 * time.Second
+	defaultJobTimeout     = 360
+	workflowFileCap       = 1 << 20
 )
 
 // Manager owns workflows, runs, jobs, runners, secrets, and the runner protocol
@@ -65,9 +66,6 @@ type Manager struct {
 	auth      *auth.Manager
 	res       *settings.Resolver
 	log       *logger.Logger
-
-	cancelMu        sync.Mutex
-	cancelRequested map[string]struct{}
 
 	wakeMu sync.Mutex
 	wake   chan struct{}
@@ -104,12 +102,11 @@ func (m *Manager) SetRunCompleted(fn RunCompletedHook) { m.runCompleted = fn }
 func NewManager(store *stores.Store, git *gitrepo.Manager, fm *forge.Manager, am *artifacts.Manager, authMgr *auth.Manager, res *settings.Resolver, log *logger.Logger) *Manager {
 	return &Manager{
 		store: store, git: git, forge: fm, artifacts: am, auth: authMgr, res: res, log: log,
-		cancelRequested: map[string]struct{}{},
-		wake:            make(chan struct{}),
-		schedCache:      map[string]*scheduleEntry{},
-		jobStatus:       map[string]jobStatusEntry{},
-		execWake:        map[string]chan struct{}{},
-		runLocks:        map[string]*runLock{},
+		wake:       make(chan struct{}),
+		schedCache: map[string]*scheduleEntry{},
+		jobStatus:  map[string]jobStatusEntry{},
+		execWake:   map[string]chan struct{}{},
+		runLocks:   map[string]*runLock{},
 	}
 }
 
@@ -170,24 +167,18 @@ func (m *Manager) wakeChan() <-chan struct{} {
 // Decodes a stored json string list
 func StringList(raw string) []string { return decodeStrings(raw) }
 
-func (m *Manager) requestCancel(jobID string) {
-	m.cancelMu.Lock()
-	m.cancelRequested[jobID] = struct{}{}
-	m.cancelMu.Unlock()
+// Persisted so every instance and restart answers the same
+func (m *Manager) requestCancel(ctx context.Context, j *db.ActionsJob) {
+	if err := m.store.RequestActionsJobCancel(ctx, j.ID); err != nil {
+		m.log.Warn("actions: request cancel of job %s: %v", j.ID, err)
+		return
+	}
+	j.CancelRequested = true
 }
 
-func (m *Manager) clearCancel(jobID string) {
-	m.cancelMu.Lock()
-	delete(m.cancelRequested, jobID)
-	m.cancelMu.Unlock()
-}
-
-// Cancellation survives restarts through the run conclusion marker
+// Job row flag or run cancel marker, both survive restarts
 func (m *Manager) cancelPending(ctx context.Context, job *db.ActionsJob) bool {
-	m.cancelMu.Lock()
-	_, ok := m.cancelRequested[job.ID]
-	m.cancelMu.Unlock()
-	if ok {
+	if job.CancelRequested {
 		return true
 	}
 	run, err := m.store.GetActionsRunByID(ctx, job.RunID)

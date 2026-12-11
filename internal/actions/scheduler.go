@@ -21,6 +21,9 @@ type scheduleEntry struct {
 // Ref events invalidate entries, this bounds staleness without them
 const scheduleRecheck = 10 * time.Minute
 
+// Fired minute markers outlive any clock skew between instances
+const scheduleFireTTL = 24 * time.Hour
+
 // Ref movement drops the cached entry so the next tick reopens the repo
 func (m *Manager) forgetSchedules(repoID string) {
 	m.schedMu.Lock()
@@ -109,6 +112,14 @@ func (m *Manager) runRepoSchedules(ctx context.Context, repo *db.GitRepository, 
 		for i, c := range sw.crons {
 			if !c.Matches(now) {
 				continue
+			}
+			claimed, err := m.store.ClaimActionsScheduleFire(ctx, repo.ID, sw.file.Path, now)
+			if err != nil {
+				m.log.Error("actions: claim schedule %s/%s %s: %v", repo.Namespace, repo.Name, sw.file.Path, err)
+				break
+			}
+			if !claimed {
+				break
 			}
 			in := &triggerInput{
 				Event: "schedule", Ref: "refs/heads/" + repo.DefaultBranch, SHA: head.String(), OnlyPath: sw.file.Path,
@@ -278,6 +289,9 @@ func (m *Manager) retentionLoop(ctx context.Context) {
 func (m *Manager) applyRetention(ctx context.Context) {
 	m.pruneCaches(ctx)
 	m.expireArtifacts(ctx)
+	if err := m.store.PruneActionsScheduleFires(ctx, time.Now().Add(-scheduleFireTTL)); err != nil {
+		m.log.Warn("actions: prune schedule markers: %v", err)
+	}
 	repos, err := m.store.ListAllGitRepositories(ctx)
 	if err != nil {
 		return

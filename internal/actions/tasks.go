@@ -19,8 +19,8 @@ func timestampOf(t time.Time) *timestamppb.Timestamp {
 	return timestamppb.New(t)
 }
 
-// Loads a job and refuses ones not assigned to the runner
-func (m *Manager) runnerOwnedJob(ctx context.Context, runner *db.ActionsRunner, jobID string) (*db.ActionsJob, error) {
+// Loads a job and refuses other runners and superseded claims
+func (m *Manager) runnerOwnedJob(ctx context.Context, runner *db.ActionsRunner, jobID, claimID string) (*db.ActionsJob, error) {
 	job, err := m.store.GetActionsJob(ctx, jobID)
 	if err != nil {
 		return nil, err
@@ -31,12 +31,16 @@ func (m *Manager) runnerOwnedJob(ctx context.Context, runner *db.ActionsRunner, 
 	if job.RunnerID != runner.ID {
 		return nil, fmt.Errorf("%w: job is not assigned to this runner", ErrDenied)
 	}
+	// Older runners send no claim and skip only this check
+	if claimID != "" && job.ClaimID != claimID {
+		return nil, fmt.Errorf("%w: job was claimed again by a later attempt", ErrDenied)
+	}
 	return job, nil
 }
 
 // The job with its run and repository for handlers that need them
-func (m *Manager) runnerJob(ctx context.Context, runner *db.ActionsRunner, jobID string) (*db.ActionsJob, *db.ActionsRun, *db.GitRepository, error) {
-	job, err := m.runnerOwnedJob(ctx, runner, jobID)
+func (m *Manager) runnerJob(ctx context.Context, runner *db.ActionsRunner, jobID, claimID string) (*db.ActionsJob, *db.ActionsRun, *db.GitRepository, error) {
+	job, err := m.runnerOwnedJob(ctx, runner, jobID, claimID)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -282,10 +286,7 @@ func (m *Manager) buildTask(ctx context.Context, repo *db.GitRepository, run *db
 	if err != nil {
 		return nil, err
 	}
-	timeout := job.TimeoutMinutes
-	if timeout <= 0 {
-		timeout = defaultJobTimeout
-	}
+	timeout := jobTimeoutMinutes(job)
 	runtime, err := m.runtimeToken(job.ID, run.ID, timeout)
 	if err != nil {
 		return nil, err
@@ -300,7 +301,7 @@ func (m *Manager) buildTask(ctx context.Context, repo *db.GitRepository, run *db
 		needs[id] = &v1.TaskNeed{Outputs: r.Outputs, Result: ProtoConclusion(r.Result)}
 	}
 	return &v1.Task{
-		JobId: job.ID, RunId: run.ID, RepoFullName: repo.Namespace + "/" + repo.Name, JobName: job.Name,
+		JobId: job.ID, ClaimId: job.ClaimID, RunId: run.ID, RepoFullName: repo.Namespace + "/" + repo.Name, JobName: job.Name,
 		WorkflowPayload:   []byte(job.WorkflowPayload),
 		Context:           mustJSON(gitCtx),
 		Secrets:           secrets,
@@ -315,6 +316,21 @@ func (m *Manager) buildTask(ctx context.Context, repo *db.GitRepository, run *db
 		Interactive:       job.Interactive,
 		DefaultActionsUrl: m.defaultActionsURL(ctx),
 	}, nil
+}
+
+// Effective wall clock cap the runner enforces on a job
+func jobTimeoutMinutes(job *db.ActionsJob) int {
+	if job.TimeoutMinutes <= 0 {
+		return defaultJobTimeout
+	}
+	return job.TimeoutMinutes
+}
+
+// Whole days covering the timeout plus margin, at least one
+func jobTokenDays(timeoutMinutes int) int32 {
+	minutes := int64(timeoutMinutes) + jobTokenMarginMinutes
+	days := (minutes + 24*60 - 1) / (24 * 60)
+	return int32(max(days, 1))
 }
 
 // Scoped api token the runner uses for checkout and publishing
@@ -334,7 +350,7 @@ func (m *Manager) issueJobToken(ctx context.Context, repo *db.GitRepository, run
 			return "", nil
 		}
 	}
-	days := jobTokenDays
+	days := jobTokenDays(jobTimeoutMinutes(job))
 	plain, row, err := m.auth.GenerateScopedAPIToken(ctx, owner, fmt.Sprintf("actions job %s", job.ID), &days, &auth.CredentialScope{
 		Type: v1.CredentialScopeType_CREDENTIAL_SCOPE_TYPE_GIT_REPO, ID: repo.Namespace + "/" + repo.Name, ReadOnly: readOnly,
 	})
@@ -367,8 +383,8 @@ func (m *Manager) revokeJobToken(ctx context.Context, job *db.ActionsJob) {
 // ── Progress ─────────────────────────────────────────────────────────────
 
 // UpdateTask records step states and tells the runner about cancellation
-func (m *Manager) UpdateTask(ctx context.Context, runner *db.ActionsRunner, jobID string, steps []*v1.JobStep, outputs, annotations string) (bool, error) {
-	job, err := m.runnerOwnedJob(ctx, runner, jobID)
+func (m *Manager) UpdateTask(ctx context.Context, runner *db.ActionsRunner, jobID, claimID string, steps []*v1.JobStep, outputs, annotations string) (bool, error) {
+	job, err := m.runnerOwnedJob(ctx, runner, jobID, claimID)
 	if err != nil {
 		return false, err
 	}
@@ -386,7 +402,7 @@ func (m *Manager) UpdateTask(ctx context.Context, runner *db.ActionsRunner, jobI
 		cols["annotations"] = annotations
 	}
 	if len(cols) > 0 {
-		owned, err := m.store.UpdateActionsJobOwned(ctx, job.ID, runner.ID, cols)
+		owned, err := m.store.UpdateActionsJobOwned(ctx, job.ID, runner.ID, claimID, cols)
 		if err != nil {
 			return false, err
 		}
@@ -398,8 +414,8 @@ func (m *Manager) UpdateTask(ctx context.Context, runner *db.ActionsRunner, jobI
 }
 
 // AppendTaskLog stores one chunk and answers the next expected index
-func (m *Manager) AppendTaskLog(ctx context.Context, runner *db.ActionsRunner, jobID string, index int, data []byte) (int, error) {
-	job, err := m.runnerOwnedJob(ctx, runner, jobID)
+func (m *Manager) AppendTaskLog(ctx context.Context, runner *db.ActionsRunner, jobID, claimID string, index int, data []byte) (int, error) {
+	job, err := m.runnerOwnedJob(ctx, runner, jobID, claimID)
 	if err != nil {
 		return 0, err
 	}
@@ -421,15 +437,17 @@ func (m *Manager) AppendTaskLog(ctx context.Context, runner *db.ActionsRunner, j
 	if len(data) > MaxJobLogChunkBytes {
 		return job.LogChunks, fmt.Errorf("%w: log chunk exceeds %d KB", ErrTooLarge, MaxJobLogChunkBytes>>10)
 	}
-	if job.LogBytes+int64(len(data)) > MaxJobLogBytes {
-		return job.LogChunks, fmt.Errorf("%w: job log exceeds %d MB", ErrTooLarge, MaxJobLogBytes>>20)
+	if job.LogTruncated || job.LogBytes+int64(len(data)) > MaxJobLogBytes {
+		return m.refuseCappedLog(ctx, runner, job, claimID)
 	}
-	if err := m.store.AppendActionsJobLog(ctx, job.ID, runner.ID, index, data, MaxJobLogBytes); err != nil {
+	if err := m.store.AppendActionsJobLog(ctx, job.ID, runner.ID, claimID, index, data, MaxJobLogBytes); err != nil {
 		switch {
+		case errors.Is(err, stores.ErrJobClaimStale):
+			return job.LogChunks, fmt.Errorf("%w: job was claimed again by a later attempt", ErrDenied)
 		case errors.Is(err, stores.ErrJobLogNotOwned):
 			return job.LogChunks, fmt.Errorf("%w: job is not running", ErrConflict)
 		case errors.Is(err, stores.ErrJobLogCapped):
-			return job.LogChunks, fmt.Errorf("%w: job log exceeds %d MB", ErrTooLarge, MaxJobLogBytes>>20)
+			return m.refuseCappedLog(ctx, runner, job, claimID)
 		case errors.Is(err, stores.ErrJobLogConflict):
 			return job.LogChunks, fmt.Errorf("%w: expected log index %d", ErrConflict, job.LogChunks)
 		}
@@ -438,9 +456,36 @@ func (m *Manager) AppendTaskLog(ctx context.Context, runner *db.ActionsRunner, j
 	return index + 1, nil
 }
 
+// Final line of a log cut at the cap
+var logTruncatedMarker = []byte(fmt.Sprintf("##[warning]Log truncated at the %d MB size limit, later output was dropped\n", MaxJobLogBytes>>20))
+
+// Writes one marker line once, then refuses like before
+func (m *Manager) refuseCappedLog(ctx context.Context, runner *db.ActionsRunner, job *db.ActionsJob, claimID string) (int, error) {
+	next := job.LogChunks
+	if !job.LogTruncated {
+		// Concurrent appends move the index, retry briefly
+		for range 3 {
+			marked, err := m.store.TruncateActionsJobLog(ctx, job.ID, runner.ID, claimID, logTruncatedMarker)
+			if err != nil {
+				m.log.Warn("actions: mark truncated log of job %s: %v", job.ID, err)
+				break
+			}
+			fresh, err := m.store.GetActionsJob(ctx, job.ID)
+			if err != nil || fresh == nil {
+				break
+			}
+			next = fresh.LogChunks
+			if marked || fresh.LogTruncated || fresh.Status != StatusRunning || fresh.RunnerID != runner.ID {
+				break
+			}
+		}
+	}
+	return next, fmt.Errorf("%w: job log exceeds %d MB", ErrTooLarge, MaxJobLogBytes>>20)
+}
+
 // CompleteTask stores the conclusion and moves the run forward
-func (m *Manager) CompleteTask(ctx context.Context, runner *db.ActionsRunner, jobID, conclusion string, steps []*v1.JobStep, outputs, annotations string) error {
-	job, run, repo, err := m.runnerJob(ctx, runner, jobID)
+func (m *Manager) CompleteTask(ctx context.Context, runner *db.ActionsRunner, jobID, claimID, conclusion string, steps []*v1.JobStep, outputs, annotations string) error {
+	job, run, repo, err := m.runnerJob(ctx, runner, jobID, claimID)
 	if err != nil {
 		return err
 	}
@@ -456,7 +501,7 @@ func (m *Manager) CompleteTask(ctx context.Context, runner *db.ActionsRunner, jo
 		conclusion = ConclusionCancelled
 	}
 	now := time.Now().UTC()
-	cols := map[string]any{"status": StatusCompleted, "conclusion": conclusion, "finished_at": now, "token_id": ""}
+	cols := map[string]any{"status": StatusCompleted, "conclusion": conclusion, "finished_at": now, "token_id": "", "cancel_requested": false}
 	if steps != nil {
 		cols["steps"] = encodeSteps(steps)
 	}
@@ -467,16 +512,15 @@ func (m *Manager) CompleteTask(ctx context.Context, runner *db.ActionsRunner, jo
 	if annotations != "" && json.Valid([]byte(annotations)) {
 		cols["annotations"] = annotations
 	}
-	owned, err := m.store.UpdateActionsJobOwned(ctx, job.ID, runner.ID, cols)
+	owned, err := m.store.UpdateActionsJobOwned(ctx, job.ID, runner.ID, claimID, cols)
 	if err != nil {
 		return err
 	}
 	if !owned {
 		return fmt.Errorf("%w: job already finished", ErrConflict)
 	}
-	job.Status, job.Conclusion, job.FinishedAt = StatusCompleted, conclusion, &now
+	job.Status, job.Conclusion, job.FinishedAt, job.CancelRequested = StatusCompleted, conclusion, &now, false
 	m.revokeJobToken(ctx, job)
-	m.clearCancel(job.ID)
 	m.closeJobExecs(ctx, job, conclusionForExecs(conclusion), "the command workspace ended")
 	m.compactJobLogs(ctx, job)
 	m.writeCommitStatus(ctx, repo, run, job, conclusion)

@@ -44,7 +44,7 @@ Every key carries the `df:` prefix.
 
 ## Leases
 
-Background jobs take a lease so one instance runs each at a time: registry garbage collection and its write pause, artifact retention, mirror syncs, git maintenance, certificate renewal, mail delivery and inbound mail polling, and audit pruning. Without redis every instance runs its own.
+Background jobs take a lease so one instance runs each at a time: registry garbage collection and its write pause, artifact retention, mirror syncs, git maintenance, certificate renewal, mail delivery and inbound mail polling, and audit pruning. Without redis every instance runs its own. Workflow schedules need no lease, the database records each fired minute so a schedule starts one run per cluster either way.
 
 ## Failure behavior
 

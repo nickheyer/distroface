@@ -44,7 +44,7 @@ func TestPutActionsJobLog(t *testing.T) {
 	if err := store.UpdateActionsJobColumns(ctx, "job1", map[string]any{"status": "running", "runner_id": "rn1"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.AppendActionsJobLog(ctx, "job1", "rn1", 2, []byte("third\n"), 1<<20); err != nil {
+	if err := store.AppendActionsJobLog(ctx, "job1", "rn1", "", 2, []byte("third\n"), 1<<20); err != nil {
 		t.Fatalf("runner append after note: %v", err)
 	}
 	chunks, _ = store.ListActionsJobLogs(ctx, "job1", 2, 0)

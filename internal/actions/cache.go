@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -112,9 +113,25 @@ func (m *Manager) cacheJob(ctx context.Context, token string) (*db.ActionsJob, e
 	return m.store.GetActionsJobByTokenID(ctx, user.TokenID)
 }
 
-// Refs whose entries restore first, the run's own then the default branch
+// Refs a run may restore from, most preferred first
 func (sc *cacheScope) preferredRefs() []string {
-	return []string{sc.run.Ref, "refs/heads/" + sc.repo.DefaultBranch}
+	var base string
+	if strings.HasPrefix(sc.run.Ref, "refs/pull/") {
+		if b := pullBaseBranch(decodePayload(sc.run.Payload)); b != "" {
+			base = "refs/heads/" + b
+		}
+	}
+	var def string
+	if sc.repo.DefaultBranch != "" {
+		def = "refs/heads/" + sc.repo.DefaultBranch
+	}
+	var out []string
+	for _, ref := range []string{sc.run.Ref, base, def} {
+		if ref != "" && !slices.Contains(out, ref) {
+			out = append(out, ref)
+		}
+	}
+	return out
 }
 
 // Comma separated, trimmed, empty entries dropped
@@ -128,10 +145,10 @@ func parseCacheKeys(raw string) []string {
 	return out
 }
 
-// Best candidate by ref preference, candidates arrive newest first
+// Best candidate by ref preference, other refs stay invisible
 func pickCache(entries []*db.ActionsCache, key string, exact bool, prefer []string) *db.ActionsCache {
 	var best *db.ActionsCache
-	bestRank := len(prefer) + 1
+	bestRank := len(prefer)
 	for _, e := range entries {
 		if exact && e.Key != key {
 			continue
@@ -139,14 +156,14 @@ func pickCache(entries []*db.ActionsCache, key string, exact bool, prefer []stri
 		if !exact && !strings.HasPrefix(e.Key, key) {
 			continue
 		}
-		rank := len(prefer)
+		rank := -1
 		for i, ref := range prefer {
 			if ref != "" && e.Ref == ref {
 				rank = i
 				break
 			}
 		}
-		if rank < bestRank {
+		if rank >= 0 && rank < bestRank {
 			best, bestRank = e, rank
 			if rank == 0 {
 				break
@@ -174,7 +191,7 @@ func (m *Manager) cacheLookup(w http.ResponseWriter, r *http.Request) {
 		if list, seen := candidates[key]; seen {
 			return list
 		}
-		list, err := m.store.ListActionsCachesByPrefix(ctx, sc.repo.ID, key, version, cacheCandidates)
+		list, err := m.store.ListActionsCachesByPrefix(ctx, sc.repo.ID, key, version, prefer, cacheCandidates)
 		if err != nil {
 			m.log.Warn("actions: cache lookup %s: %v", key, err)
 		}
@@ -260,7 +277,7 @@ func (m *Manager) cacheReserve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
-	exists, err := m.store.ActionsCacheExists(ctx, sc.repo.ID, body.Key, body.Version, time.Now().Add(-cacheReservedTTL))
+	exists, err := m.store.ActionsCacheExists(ctx, sc.repo.ID, body.Key, body.Version, sc.run.Ref, time.Now().Add(-cacheReservedTTL))
 	if err != nil {
 		cacheError(w, http.StatusInternalServerError, "lookup failed")
 		return

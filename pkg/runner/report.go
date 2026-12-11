@@ -64,6 +64,8 @@ type reporter struct {
 	lastReport  string
 	dirty       bool
 	wake        chan struct{}
+	// Server refused the claim, further pushes only fail
+	lost bool
 }
 
 func newReporter(j *job) *reporter {
@@ -471,9 +473,12 @@ func (r *reporter) daemon(ctx context.Context, stop <-chan struct{}) {
 // Sends changed state, acts on a cancel the server answers with
 func (r *reporter) sync(ctx context.Context) {
 	r.mu.Lock()
-	dirty := r.dirty
+	dirty, lost := r.dirty, r.lost
 	r.dirty = false
 	r.mu.Unlock()
+	if lost {
+		return
+	}
 	steps, _, ann := r.snapshot()
 	key := reportKey(steps, ann)
 	r.mu.Lock()
@@ -484,9 +489,16 @@ func (r *reporter) sync(ctx context.Context) {
 	}
 	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
-	cancelled, err := r.j.r.client.UpdateTask(rctx, r.j.task.JobId, steps, "", ann)
+	cancelled, err := r.j.r.client.UpdateTask(rctx, r.j.task.JobId, r.j.task.ClaimId, steps, "", ann)
 	if err != nil {
 		r.j.r.out.Printf("job %s: update: %v", shortID(r.j.task.JobId), err)
+		if claimLost(err) {
+			r.mu.Lock()
+			r.lost = true
+			r.mu.Unlock()
+			r.j.requestCancel(claimLostMsg)
+			return
+		}
 		r.mu.Lock()
 		r.dirty = true
 		r.mu.Unlock()

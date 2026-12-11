@@ -39,7 +39,7 @@ func (m *Manager) startRuns(ctx context.Context, repo *db.GitRepository, r *gitr
 // Marks a job finished without a runner
 func (m *Manager) failJob(ctx context.Context, repo *db.GitRepository, run *db.ActionsRun, j *db.ActionsJob, conclusion, note string) {
 	now := time.Now().UTC()
-	cols := map[string]any{"status": StatusCompleted, "conclusion": conclusion, "finished_at": now}
+	cols := map[string]any{"status": StatusCompleted, "conclusion": conclusion, "finished_at": now, "cancel_requested": false}
 	if note != "" {
 		var ann []any
 		_ = json.Unmarshal([]byte(j.Annotations), &ann)
@@ -51,13 +51,12 @@ func (m *Manager) failJob(ctx context.Context, repo *db.GitRepository, run *db.A
 		cols["started_at"] = now
 		j.StartedAt = &now
 	}
-	j.Status, j.Conclusion, j.FinishedAt = StatusCompleted, conclusion, &now
+	j.Status, j.Conclusion, j.FinishedAt, j.CancelRequested = StatusCompleted, conclusion, &now, false
 	_ = m.store.UpdateActionsJobColumns(ctx, j.ID, cols)
 	if note != "" {
 		m.noteJobLog(ctx, j, note)
 	}
 	m.revokeJobToken(ctx, j)
-	m.clearCancel(j.ID)
 	m.closeJobExecs(ctx, j, conclusion, "the command workspace ended: "+note)
 	m.writeCommitStatus(ctx, repo, run, j, conclusion)
 	// Children of a failed caller never start
@@ -101,7 +100,6 @@ func (m *Manager) completeRun(ctx context.Context, repo *db.GitRepository, run *
 				conclusion = c
 			}
 		}
-		m.clearCancel(j.ID)
 	}
 	if conclusion == ConclusionTimedOut {
 		conclusion = ConclusionFailure
@@ -215,7 +213,7 @@ func (m *Manager) cancelRun(ctx context.Context, repo *db.GitRepository, run *db
 		case StatusWaiting, StatusQueued:
 			m.failJob(ctx, repo, run, j, ConclusionCancelled, "")
 		case StatusRunning:
-			m.requestCancel(j.ID)
+			m.requestCancel(ctx, j)
 			running = true
 		}
 	}
@@ -247,8 +245,8 @@ func (m *Manager) ApproveRun(ctx context.Context, repo *db.GitRepository, run *d
 // Columns that return a job to the queue for another attempt
 func resetJobColumns(attempt int) map[string]any {
 	return map[string]any{
-		"status": StatusWaiting, "conclusion": "", "runner_id": "", "attempt": attempt,
-		"steps": "[]", "outputs": "{}", "annotations": "[]", "token_id": "", "log_chunks": 0, "log_bytes": 0, "log_digest": "",
+		"status": StatusWaiting, "conclusion": "", "runner_id": "", "claim_id": "", "cancel_requested": false, "attempt": attempt,
+		"steps": "[]", "outputs": "{}", "annotations": "[]", "token_id": "", "log_chunks": 0, "log_bytes": 0, "log_digest": "", "log_truncated": false,
 		"started_at": nil, "finished_at": nil,
 	}
 }
@@ -366,7 +364,7 @@ func (m *Manager) resetFailedJobs(ctx context.Context, jobs []*db.ActionsJob, at
 			continue
 		}
 		for cur := byID[j.ParentJobID]; cur != nil; cur = byID[cur.ParentJobID] {
-			cols := map[string]any{"status": StatusWaiting, "conclusion": "", "outputs": "{}", "finished_at": nil, "attempt": attempt}
+			cols := map[string]any{"status": StatusWaiting, "conclusion": "", "outputs": "{}", "finished_at": nil, "attempt": attempt, "cancel_requested": false}
 			if err := m.store.UpdateActionsJobColumns(ctx, cur.ID, cols); err != nil {
 				return err
 			}
@@ -464,7 +462,7 @@ func (m *Manager) cancelJobGroup(ctx context.Context, repo *db.GitRepository, j 
 		case StatusWaiting, StatusQueued:
 			m.failJob(ctx, repo, run, other, ConclusionCancelled, "cancelled by concurrency group "+j.Concurrency)
 		case StatusRunning:
-			m.requestCancel(other.ID)
+			m.requestCancel(ctx, other)
 		}
 	}
 	// Other runs advance outside this lock, never waiting on it
@@ -492,7 +490,7 @@ func (m *Manager) failFast(ctx context.Context, repo *db.GitRepository, run *db.
 		case StatusWaiting, StatusQueued:
 			m.failJob(ctx, repo, run, j, ConclusionCancelled, "cancelled by fail-fast after "+failed.Name+" failed")
 		case StatusRunning:
-			m.requestCancel(j.ID)
+			m.requestCancel(ctx, j)
 		}
 	}
 }

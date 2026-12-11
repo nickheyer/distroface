@@ -22,8 +22,9 @@ const (
 
 // Buffers job output and ships it in ordered chunks
 type logStream struct {
-	client *Client
-	jobID  string
+	client  *Client
+	jobID   string
+	claimID string
 
 	mu      sync.Mutex
 	buf     bytes.Buffer
@@ -174,6 +175,9 @@ func (l *logStream) Write(p []byte) (int, error) {
 	if len(data) > 0 {
 		l.partial = append([]byte(nil), data...)
 	}
+	if len(l.partial) >= logFlushBytes {
+		l.shipPartial()
+	}
 	big := l.buf.Len() >= logFlushBytes
 	l.mu.Unlock()
 	if big {
@@ -193,13 +197,55 @@ func (l *logStream) Line(format string, args ...any) {
 	_, _ = l.Write([]byte(s))
 }
 
-// Pending bytes, partial line included when forced
+// Ships the partial line minus a possible mask prefix
+func (l *logStream) shipPartial() {
+	cut := l.safeCut(string(l.partial))
+	if cut == 0 {
+		return
+	}
+	l.buf.WriteString(l.mask(string(l.partial[:cut])))
+	l.partial = append([]byte(nil), l.partial[cut:]...)
+}
+
+// Cut point that never splits a masked value
+func (l *logStream) safeCut(p string) int {
+	cut := len(p) - l.maskTail(p)
+	for moved := true; moved && cut > 0; {
+		moved = false
+		for _, m := range l.masks {
+			from, to := max(0, cut-len(m)+1), min(len(p), cut+len(m)-1)
+			if from >= to {
+				continue
+			}
+			// A mask straddling the cut pulls the cut back
+			if i := strings.Index(p[from:to], m); i >= 0 && from+i < cut {
+				cut, moved = from+i, true
+			}
+		}
+	}
+	return cut
+}
+
+// Length of the tail that may begin a mask
+func (l *logStream) maskTail(p string) int {
+	best := 0
+	for _, m := range l.masks {
+		for i := max(0, len(p)-len(m)+1); i < len(p)-best; i++ {
+			if strings.HasPrefix(m, p[i:]) {
+				best = len(p) - i
+				break
+			}
+		}
+	}
+	return best
+}
+
+// Pending bytes, forced flushes add the safe partial line
 func (l *logStream) take(force bool) []byte {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if force && len(l.partial) > 0 {
-		l.buf.WriteString(l.mask(string(l.partial)))
-		l.partial = nil
+		l.shipPartial()
 	}
 	if l.buf.Len() == 0 {
 		return nil
@@ -253,7 +299,7 @@ func (l *logStream) send(ctx context.Context, chunk []byte) error {
 	var lastErr error
 	for attempt := range 3 {
 		sctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-		next, err := l.client.AppendLog(sctx, l.jobID, l.index, chunk)
+		next, err := l.client.AppendLog(sctx, l.jobID, l.claimID, l.index, chunk)
 		cancel()
 		if err == nil {
 			l.index = next
@@ -262,7 +308,7 @@ func (l *logStream) send(ctx context.Context, chunk []byte) error {
 		lastErr = err
 		if isCode(err, connect.CodeFailedPrecondition) {
 			sctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-			next, err = l.client.AppendLog(sctx, l.jobID, -1, chunk)
+			next, err = l.client.AppendLog(sctx, l.jobID, l.claimID, -1, chunk)
 			cancel()
 			if err == nil {
 				l.index = next
@@ -290,6 +336,12 @@ func (l *logStream) Close(ctx context.Context) error {
 		close(l.done)
 	}
 	<-l.stopped
+	l.mu.Lock()
+	if len(l.partial) > 0 {
+		l.buf.WriteString(l.mask(string(l.partial)))
+		l.partial = nil
+	}
+	l.mu.Unlock()
 	l.flush(ctx, true)
 	l.mu.Lock()
 	defer l.mu.Unlock()
